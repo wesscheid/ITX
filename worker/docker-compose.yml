@@ -1,0 +1,26 @@
+# ITX worker on the TrigKey (or any Docker host).
+#   docker compose -f worker/docker-compose.yml --env-file worker/.env.worker up -d --build
+# Secrets live in worker/.env.worker (never committed). See .env.worker.example.
+services:
+  itx-worker:
+    build:
+      context: ..
+      dockerfile: worker/Dockerfile
+      args:
+        YTDLP_VERSION: ${YTDLP_VERSION:-latest}
+    image: itx-worker:0.1.30
+    container_name: itx-worker
+    restart: unless-stopped
+    env_file:
+      - .env.worker
+    environment:
+      ITX_WORKER_MODE: "true"
+      PORT: "10000"
+    ports:
+      - "127.0.0.1:10000:10000"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:10000/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
