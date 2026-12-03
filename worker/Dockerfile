@@ -33,7 +33,9 @@ RUN mkdir -p /app/server/bin \
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
-COPY server/server.js server/
+# server/package.json scopes server/ as CommonJS (root package.json is
+# "type": "module"); without it node treats server.js as ESM and require fails.
+COPY server/server.js server/package.json server/
 
 EXPOSE 10000
 CMD ["node", "server/server.js"]
