@@ -17,6 +17,8 @@ services:
     envVars:
       - key: ITX_WORKER_MODE
         value: "true"
+      - key: ITX_HOST_LABEL
+        value: "Render"
       - key: GEMINI_API_KEY
         sync: false
       - key: FIREBASE_SERVICE_ACCOUNT

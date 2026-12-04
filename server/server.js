@@ -145,6 +145,9 @@ const ITX_WORKER_URL = (process.env.ITX_WORKER_URL || "").replace(/\/$/, "");
 const RENDER_WORKER_URL = (process.env.RENDER_WORKER_URL || "").replace(/\/$/, "");
 const WORKER_SHARED_SECRET = process.env.WORKER_SHARED_SECRET || "";
 const IS_WORKER_MODE = process.env.ITX_WORKER_MODE === "true";
+// Friendly host name for verbose logs, so it's clear which instance handled
+// a request: Vercel (router), TrigKey (primary worker), Render (backup).
+const HOST_LABEL = process.env.ITX_HOST_LABEL || (IS_WORKER_MODE ? "Worker" : process.env.VERCEL ? "Vercel" : "Local");
 const WORKER_HEALTH_TIMEOUT_MS = 4000;
 let workerHealthCache = { ok: false, at: 0 };
 
@@ -162,7 +165,7 @@ async function checkWorkerHealth(baseUrl) {
     ok = false;
   }
   workerHealthCache = { ok, at: now };
-  console.log(`🔍 Worker health ${baseUrl}: ${ok ? "ok" : "unreachable"}`);
+  console.log(`🔍 [${HOST_LABEL}] Worker health check: ${ok ? "ok" : "unreachable"}`);
   return ok;
 }
 
@@ -173,9 +176,10 @@ async function checkWorkerHealth(baseUrl) {
 // was received): the caller may fail over. Remote 'error' lines are held back
 // until we know we will not fail over, so the frontend never sees an error
 // for an attempt that is about to be retried elsewhere.
-async function tryRemoteTranscribe(baseUrl, jobId, url, targetLanguage, res) {
+async function tryRemoteTranscribe(baseUrl, label, jobId, url, targetLanguage, res) {
   const headers = { "Content-Type": "application/json", "x-itx-job-id": jobId };
   if (WORKER_SHARED_SECRET) headers["x-itx-worker-secret"] = WORKER_SHARED_SECRET;
+  res.write(JSON.stringify({ type: "log", message: `[${HOST_LABEL}] Routing to ${label} worker…` }) + "\n");
   let remote;
   try {
     remote = await fetch(`${baseUrl}/api/transcribe`, {
@@ -184,13 +188,13 @@ async function tryRemoteTranscribe(baseUrl, jobId, url, targetLanguage, res) {
       body: JSON.stringify({ url, targetLanguage }),
     });
   } catch (e) {
-    console.error(`❌ Worker ${baseUrl} unreachable:`, e.message);
-    res.write(JSON.stringify({ type: "log", message: `Worker ${baseUrl} unreachable (${e.message}), trying next option…` }) + "\n");
+    console.error(`❌ [${label}] Worker unreachable:`, e.message);
+    res.write(JSON.stringify({ type: "log", message: `[${label}] Worker unreachable (${e.message}), trying next option…` }) + "\n");
     return { handled: false };
   }
   if (!remote.ok || !remote.body) {
-    console.error(`❌ Worker ${baseUrl} returned HTTP ${remote.status}`);
-    res.write(JSON.stringify({ type: "log", message: `Worker ${baseUrl} returned HTTP ${remote.status}, trying next option…` }) + "\n");
+    console.error(`❌ [${label}] Worker returned HTTP ${remote.status}`);
+    res.write(JSON.stringify({ type: "log", message: `[${label}] Worker returned HTTP ${remote.status}, trying next option…` }) + "\n");
     return { handled: false };
   }
   let buf = "";
@@ -215,13 +219,13 @@ async function tryRemoteTranscribe(baseUrl, jobId, url, targetLanguage, res) {
     }
     if (buf.trim()) handleLine(buf);
   } catch (e) {
-    console.error(`❌ Worker ${baseUrl} stream failed:`, e.message);
+    console.error(`❌ [${label}] Worker stream failed:`, e.message);
     if (geminiStarted) {
-      res.write(JSON.stringify({ type: "error", data: { message: `Worker stream failed after Gemini started: ${e.message}` } }) + "\n");
+      res.write(JSON.stringify({ type: "error", data: { message: `[${label}] Worker stream failed after Gemini started: ${e.message}` } }) + "\n");
       res.end();
       return { handled: true };
     }
-    res.write(JSON.stringify({ type: "log", message: "Worker stream failed before Gemini started, trying next option…" }) + "\n");
+    res.write(JSON.stringify({ type: "log", message: `[${label}] Worker stream failed before Gemini started, trying next option…` }) + "\n");
     return { handled: false };
   }
   if (gotResult || geminiStarted) {
@@ -230,7 +234,7 @@ async function tryRemoteTranscribe(baseUrl, jobId, url, targetLanguage, res) {
     return { handled: true };
   }
   // Stream ended with no result and Gemini never started: safe to fail over.
-  res.write(JSON.stringify({ type: "log", message: "Worker finished without a result, trying next option…" }) + "\n");
+  res.write(JSON.stringify({ type: "log", message: `[${label}] Worker finished without a result, trying next option…` }) + "\n");
   return { handled: false };
 }
 
@@ -400,6 +404,7 @@ app.get("/api/health", (req, res) => {
     ytDlpVersion: version,
     ytDlpPath: YTDLP_PATH,
     workerMode: IS_WORKER_MODE,
+    hostLabel: HOST_LABEL,
     remoteWorkersConfigured: Boolean(ITX_WORKER_URL || RENDER_WORKER_URL),
     updateLog,
     binContents: binFiles,
@@ -900,7 +905,9 @@ app.post("/api/transcribe", async (req, res) => {
 
     res.setHeader('Content-Type', 'application/x-ndjson');
     res.setHeader('Transfer-Encoding', 'chunked');
-    res.write(JSON.stringify({ type: 'job', jobId, route: isYouTubeUrl(url) ? 'gemini-direct' : 'yt-dlp' }) + '\n');
+    const route = isYouTubeUrl(url) ? 'gemini-direct' : 'yt-dlp';
+    res.write(JSON.stringify({ type: 'job', jobId, route, host: HOST_LABEL }) + '\n');
+    res.write(JSON.stringify({ type: 'log', message: `[${HOST_LABEL}] Handling request (route: ${route}, job ${jobId})` }) + '\n');
 
     const prompt = `
       You are an expert transcriptionist and translator.
@@ -917,8 +924,9 @@ app.post("/api/transcribe", async (req, res) => {
     // Public videos only; private/unlisted/over-quota falls back to yt-dlp.
     if (isYouTubeUrl(url)) {
       try {
-        res.write(JSON.stringify({ type: 'status', message: 'Sending YouTube URL direct to Gemini...' }) + '\n');
+        res.write(JSON.stringify({ type: 'status', message: `[${HOST_LABEL}] Sending YouTube URL direct to Gemini...` }) + '\n');
         const resultData = await transcribeYouTubeDirect(url, prompt);
+        res.write(JSON.stringify({ type: 'log', message: `[${HOST_LABEL}] Completed via gemini-direct` }) + '\n');
         res.write(JSON.stringify({ type: 'result', data: resultData }) + '\n');
         return res.end();
       } catch (directErr) {
@@ -928,7 +936,7 @@ app.post("/api/transcribe", async (req, res) => {
           return res.end();
         }
         console.log(`ℹ️ [${jobId}] Gemini direct YouTube rejected (${directErr.message}), falling back to yt-dlp…`);
-        res.write(JSON.stringify({ type: 'log', message: `Gemini direct YouTube unavailable (${directErr.message}), falling back to downloader…` }) + '\n');
+        res.write(JSON.stringify({ type: 'log', message: `[${HOST_LABEL}] Gemini direct YouTube unavailable (${directErr.message}), falling back to downloader…` }) + '\n');
       }
     }
 
@@ -939,10 +947,10 @@ app.post("/api/transcribe", async (req, res) => {
     if (isVercel && !IS_WORKER_MODE && ITX_WORKER_URL) {
       const healthy = await checkWorkerHealth(ITX_WORKER_URL);
       if (healthy) {
-        const routed = await tryRemoteTranscribe(ITX_WORKER_URL, jobId, url, targetLanguage, res);
+        const routed = await tryRemoteTranscribe(ITX_WORKER_URL, 'TrigKey', jobId, url, targetLanguage, res);
         if (routed.handled) return;
       } else {
-        res.write(JSON.stringify({ type: 'log', message: 'TrigKey worker unreachable, using local downloader…' }) + '\n');
+        res.write(JSON.stringify({ type: 'log', message: `[${HOST_LABEL}] TrigKey worker unreachable, using local downloader…` }) + '\n');
       }
     }
 
@@ -950,14 +958,15 @@ app.post("/api/transcribe", async (req, res) => {
     console.log("Fetching bytes for platform:", url);
     if (!fs.existsSync(YTDLP_PATH)) {
       if (isVercel && !IS_WORKER_MODE && RENDER_WORKER_URL) {
-        res.write(JSON.stringify({ type: 'log', message: 'yt-dlp not found locally, trying Render backup…' }) + '\n');
-        const routed = await tryRemoteTranscribe(RENDER_WORKER_URL, jobId, url, targetLanguage, res);
+        res.write(JSON.stringify({ type: 'log', message: `[${HOST_LABEL}] yt-dlp not found locally, trying Render backup…` }) + '\n');
+        const routed = await tryRemoteTranscribe(RENDER_WORKER_URL, 'Render', jobId, url, targetLanguage, res);
         if (routed.handled) return;
       }
       res.write(JSON.stringify({ type: 'error', data: { message: "yt-dlp binary not found on server" } }) + '\n');
       return res.end();
     }
 
+    res.write(JSON.stringify({ type: 'log', message: `[${HOST_LABEL}] Handling locally with yt-dlp…` }) + '\n');
     const cookiePath = await getCookiesPath(url);
 
     // YouTube fallback keeps player_client + PO token; other sites get no
@@ -1029,8 +1038,8 @@ app.post("/api/transcribe", async (req, res) => {
           // Last resort, before Gemini has started: the Render backup.
           // (Only reached when the local download produced nothing.)
           if (isVercel && !IS_WORKER_MODE && RENDER_WORKER_URL) {
-            res.write(JSON.stringify({ type: 'log', message: 'Local download failed, trying Render backup (may take ~1 min to wake)…' }) + '\n');
-            const routed = await tryRemoteTranscribe(RENDER_WORKER_URL, jobId, url, targetLanguage, res);
+            res.write(JSON.stringify({ type: 'log', message: `[${HOST_LABEL}] Local download failed, trying Render backup (may take ~1 min to wake)…` }) + '\n');
+            const routed = await tryRemoteTranscribe(RENDER_WORKER_URL, 'Render', jobId, url, targetLanguage, res);
             if (routed.handled) return;
           }
           res.write(JSON.stringify({ type: 'error', data: { error: "Failed to fetch media bytes", details: stderrData } }) + '\n');
@@ -1038,7 +1047,7 @@ app.post("/api/transcribe", async (req, res) => {
         }
         console.log(`📦 Media bytes fetched: ${stats.size} bytes (Exit Code: ${code})`);
 
-        res.write(JSON.stringify({ type: 'status', message: 'Processing with Gemini...' }) + '\n');
+        res.write(JSON.stringify({ type: 'status', message: `[${HOST_LABEL}] Processing with Gemini...` }) + '\n');
         console.log("🤖 Sending to Gemini Flash 1.5...");
 
         const audioBase64 = fs.readFileSync(tempAudioPath, { encoding: 'base64' });
@@ -1054,6 +1063,7 @@ app.post("/api/transcribe", async (req, res) => {
         cleanupAudio();
 
         console.log("✅ Gemini response received");
+        res.write(JSON.stringify({ type: 'log', message: `[${HOST_LABEL}] Completed via yt-dlp` }) + '\n');
         res.write(JSON.stringify({ type: 'result', data: resultData }) + '\n');
         res.end();
       } catch (geminiErr) {

@@ -15,6 +15,7 @@ services:
       - .env.worker
     environment:
       ITX_WORKER_MODE: "true"
+      ITX_HOST_LABEL: "TrigKey"
       PORT: "10000"
     ports:
       - "127.0.0.1:10000:10000"
