@@ -1,0 +1,25 @@
+# Render Blueprint — ITX worker (backup for the TrigKey primary).
+# Free web service, same server.js via the existing render-build script.
+# In Render: New -> Blueprint -> connect this repo. Set GEMINI_API_KEY and
+# FIREBASE_SERVICE_ACCOUNT in the dashboard (same values as Vercel).
+# Free tier spins down after 15 min idle and takes ~1 min to wake — fine for
+# a backup, which is only hit when the TrigKey is down and Vercel local
+# already failed before Gemini started.
+services:
+  - type: web
+    name: itx-worker
+    env: node
+    plan: free
+    region: oregon
+    buildCommand: npm run render-build
+    startCommand: node server/server.js
+    healthCheckPath: /api/health
+    envVars:
+      - key: ITX_WORKER_MODE
+        value: "true"
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: FIREBASE_SERVICE_ACCOUNT
+        sync: false
+      - key: WORKER_SHARED_SECRET
+        generateValue: true

@@ -71,6 +71,169 @@ if (!apiKey) {
 
 const genAI = new GoogleGenAI({ apiKey });
 
+// ---------- Shared yt-dlp / Gemini-direct helpers (v0.1.30) ----------
+const YTDLP_COMMON_ARGS = ["--retries", "10", "--fragment-retries", "10", "--socket-timeout", "30"];
+const YTDLP_UA_CHROME = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36";
+const YTDLP_UA_IOS = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
+
+function isYouTubeUrl(u) {
+  const s = String(u || "").toLowerCase();
+  return s.includes("youtube.com") || s.includes("youtu.be");
+}
+
+// One YouTube extractor-args string, shared by resolve/download/transcribe.
+// Returns the player_client + PO token args; "" for non-YouTube URLs (yt-dlp
+// ignores youtube args on other extractors, so omit them there).
+function youtubeExtractorArgs() {
+  let args = "youtube:player_client=web,ios";
+  const poToken = getPoToken("ios");
+  if (poToken) args += `;po_token=ios+${poToken}`;
+  return args;
+}
+
+const GEMINI_RESULT_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    originalText: { type: Type.STRING },
+    translatedText: { type: Type.STRING },
+    title: { type: Type.STRING },
+  },
+  required: ["originalText", "translatedText", "title"],
+};
+
+async function transcribeWithGeminiParts(parts, prompt) {
+  const response = await genAI.models.generateContent({
+    model: "gemini-2.5-flash",
+    contents: [{ role: "user", parts: [...parts, { text: prompt }] }],
+    config: { responseMimeType: "application/json", responseSchema: GEMINI_RESULT_SCHEMA },
+  });
+  const rawText = response.text;
+  if (!rawText) throw new Error("Gemini returned no text");
+  try {
+    return JSON.parse(rawText);
+  } catch (e) {
+    e.rawText = rawText;
+    throw e;
+  }
+}
+
+// YouTube direct-to-Gemini: no yt-dlp, no cookies, no PO token, no download.
+// Gemini fetches the video itself. Limits (Google docs): public videos only
+// (not private/unlisted), 8h of YouTube video/day, 1 video per request.
+async function transcribeYouTubeDirect(url, prompt) {
+  return transcribeWithGeminiParts([{ fileData: { fileUri: url } }], prompt);
+}
+
+// True when a Gemini direct-YouTube failure is one of the documented
+// rejections worth falling back to yt-dlp for (private/unlisted, not public,
+// bad/unsupported URL, daily YouTube quota). Other errors (5xx, auth, bad
+// API key) are surfaced as-is instead of burning a yt-dlp attempt.
+function isGeminiYouTubeRejection(err) {
+  const m = String((err && err.message) || err || "").toLowerCase();
+  return /400|invalid argument|private|unlisted|not public|only public|permission|forbidden|not found|unavailable|daily|8 hours|quota|429/.test(m);
+}
+
+// ---------- Worker failover router (v0.1.30) ----------
+// This same server.js runs on Vercel (router), on the TrigKey worker and on
+// the Render backup. Only the Vercel instance routes: it tries the TrigKey
+// worker first, falls back to its own local yt-dlp path for short jobs, and
+// the local path tries the Render worker only if it fails before Gemini
+// starts. Workers (ITX_WORKER_MODE=true) never route onwards.
+// Env (Vercel only): ITX_WORKER_URL, RENDER_WORKER_URL, WORKER_SHARED_SECRET.
+// Env (workers only): ITX_WORKER_MODE=true, WORKER_SHARED_SECRET, GEMINI_API_KEY.
+const ITX_WORKER_URL = (process.env.ITX_WORKER_URL || "").replace(/\/$/, "");
+const RENDER_WORKER_URL = (process.env.RENDER_WORKER_URL || "").replace(/\/$/, "");
+const WORKER_SHARED_SECRET = process.env.WORKER_SHARED_SECRET || "";
+const IS_WORKER_MODE = process.env.ITX_WORKER_MODE === "true";
+const WORKER_HEALTH_TIMEOUT_MS = 4000;
+let workerHealthCache = { ok: false, at: 0 };
+
+async function checkWorkerHealth(baseUrl) {
+  const now = Date.now();
+  if (now - workerHealthCache.at < 30000) return workerHealthCache.ok;
+  let ok = false;
+  try {
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), WORKER_HEALTH_TIMEOUT_MS);
+    const r = await fetch(`${baseUrl}/api/health`, { signal: ctrl.signal });
+    clearTimeout(t);
+    ok = r.ok;
+  } catch (e) {
+    ok = false;
+  }
+  workerHealthCache = { ok, at: now };
+  console.log(`🔍 Worker health ${baseUrl}: ${ok ? "ok" : "unreachable"}`);
+  return ok;
+}
+
+// Proxy one /api/transcribe call to a remote worker, forwarding its NDJSON
+// stream to the client. Returns { handled } — handled=true means the remote
+// stream finished (result, or an error after Gemini started) and res is
+// already ended. handled=false means nothing Gemini-side started (or nothing
+// was received): the caller may fail over. Remote 'error' lines are held back
+// until we know we will not fail over, so the frontend never sees an error
+// for an attempt that is about to be retried elsewhere.
+async function tryRemoteTranscribe(baseUrl, jobId, url, targetLanguage, res) {
+  const headers = { "Content-Type": "application/json", "x-itx-job-id": jobId };
+  if (WORKER_SHARED_SECRET) headers["x-itx-worker-secret"] = WORKER_SHARED_SECRET;
+  let remote;
+  try {
+    remote = await fetch(`${baseUrl}/api/transcribe`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ url, targetLanguage }),
+    });
+  } catch (e) {
+    console.error(`❌ Worker ${baseUrl} unreachable:`, e.message);
+    res.write(JSON.stringify({ type: "log", message: `Worker ${baseUrl} unreachable (${e.message}), trying next option…` }) + "\n");
+    return { handled: false };
+  }
+  if (!remote.ok || !remote.body) {
+    console.error(`❌ Worker ${baseUrl} returned HTTP ${remote.status}`);
+    res.write(JSON.stringify({ type: "log", message: `Worker ${baseUrl} returned HTTP ${remote.status}, trying next option…` }) + "\n");
+    return { handled: false };
+  }
+  let buf = "";
+  let geminiStarted = false;
+  let gotResult = false;
+  let heldErrorLine = null;
+  const handleLine = (line) => {
+    if (!line.trim()) return;
+    let msg = null;
+    try { msg = JSON.parse(line); } catch { /* forward unparsable lines as-is */ }
+    if (msg && msg.type === "error") { heldErrorLine = line; return; }
+    if (msg && (msg.type === "status" || msg.type === "result")) geminiStarted = true;
+    if (msg && msg.type === "result") gotResult = true;
+    res.write(line + "\n");
+  };
+  try {
+    for await (const chunk of remote.body) {
+      buf += Buffer.from(chunk).toString("utf8");
+      const lines = buf.split("\n");
+      buf = lines.pop() || "";
+      for (const line of lines) handleLine(line);
+    }
+    if (buf.trim()) handleLine(buf);
+  } catch (e) {
+    console.error(`❌ Worker ${baseUrl} stream failed:`, e.message);
+    if (geminiStarted) {
+      res.write(JSON.stringify({ type: "error", data: { message: `Worker stream failed after Gemini started: ${e.message}` } }) + "\n");
+      res.end();
+      return { handled: true };
+    }
+    res.write(JSON.stringify({ type: "log", message: "Worker stream failed before Gemini started, trying next option…" }) + "\n");
+    return { handled: false };
+  }
+  if (gotResult || geminiStarted) {
+    if (heldErrorLine) res.write(heldErrorLine + "\n");
+    res.end();
+    return { handled: true };
+  }
+  // Stream ended with no result and Gemini never started: safe to fail over.
+  res.write(JSON.stringify({ type: "log", message: "Worker finished without a result, trying next option…" }) + "\n");
+  return { handled: false };
+}
+
 // Simple in-memory cache for metadata
 const metadataCache = new Map();
 const CACHE_TTL = 10 * 60 * 1000; // 10 minutes
@@ -84,6 +247,21 @@ app.use((req, res, next) => {
     console.log(`📡 [${req.method}] ${req.path} - Body size: ${JSON.stringify(req.body).length} chars`);
   }
   next();
+});
+
+// Worker auth (workers only): when ITX_WORKER_MODE=true and a
+// WORKER_SHARED_SECRET is set, /api/* except /api/health requires the shared
+// secret (header x-itx-worker-secret) or a localhost caller. The Vercel
+// router never sets ITX_WORKER_MODE, so its public API is unaffected.
+// The secret is never logged.
+app.use((req, res, next) => {
+  if (!IS_WORKER_MODE || !process.env.WORKER_SHARED_SECRET) return next();
+  if (req.path === "/api/health") return next();
+  if (!req.path.startsWith("/api/")) return next();
+  if (req.get("x-itx-worker-secret") === process.env.WORKER_SHARED_SECRET) return next();
+  const remote = req.ip || (req.socket && req.socket.remoteAddress) || "";
+  if (remote === "127.0.0.1" || remote === "::1" || remote === "::ffff:127.0.0.1") return next();
+  return res.status(401).json({ error: "Unauthorized worker request" });
 });
 
 // ---------- Firestore Helpers ----------
@@ -221,6 +399,8 @@ app.get("/api/health", (req, res) => {
     ytDlpAvailable: exists,
     ytDlpVersion: version,
     ytDlpPath: YTDLP_PATH,
+    workerMode: IS_WORKER_MODE,
+    remoteWorkersConfigured: Boolean(ITX_WORKER_URL || RENDER_WORKER_URL),
     updateLog,
     binContents: binFiles,
     cwd: process.cwd(),
@@ -544,17 +724,16 @@ app.get("/api/resolve", async (req, res) => {
     const cookiePath = await getCookiesPath(cleanUrl);
     const cookieArg = cookiePath ? `--cookies "${cookiePath}"` : "";
 
+    // Unified flags (v0.1.30): retries on every yt-dlp call, same YouTube
+    // extractor args (incl. PO token) on both the fast path and the -J fallback.
+    const commonArgs = YTDLP_COMMON_ARGS.join(" ");
     let extractorArgs = "";
-    if (cleanUrl.includes("youtube.com") || cleanUrl.includes("youtu.be")) {
-      extractorArgs = '--extractor-args "youtube:player_client=ios,web"';
-      const poToken = getPoToken("ios");
-      if (poToken) {
-        extractorArgs = `--extractor-args "youtube:player_client=ios,web;po_token=ios+${poToken}"`;
-      }
+    if (isYouTubeUrl(cleanUrl)) {
+      extractorArgs = `--extractor-args "${youtubeExtractorArgs()}"`;
     }
 
     // 1. Try to get direct URL first (faster for some sites)
-    const cmd = `"${YTDLP_PATH}" --user-agent "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1" ${cookieArg} ${extractorArgs} --get-url -f "best[height<=720][vcodec!='none'][acodec!='none']/best" "${cleanUrl.replace(/"/g, '\"')}"`;
+    const cmd = `"${YTDLP_PATH}" ${commonArgs} --user-agent "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1" ${cookieArg} ${extractorArgs} --get-url -f "best[height<=720][vcodec!='none'][acodec!='none']/best" "${cleanUrl.replace(/"/g, '\"')}"`;
 
     exec(cmd, { timeout: 30000, maxBuffer: 10 * 1024 * 1024 }, (err, stdout, stderr) => {
       if (!err && stdout.trim()) {
@@ -570,7 +749,7 @@ app.get("/api/resolve", async (req, res) => {
       }
 
       // 2. Fallback to full JSON metadata extraction (-J)
-      const metaCmd = `"${YTDLP_PATH}" --user-agent "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36" ${cookieArg} -J "${cleanUrl.replace(/"/g, '\"')}"`;
+      const metaCmd = `"${YTDLP_PATH}" ${commonArgs} --user-agent "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36" ${cookieArg} ${extractorArgs} -J "${cleanUrl.replace(/"/g, '\"')}"`;
       
       exec(metaCmd, { maxBuffer: 50 * 1024 * 1024 }, (mErr, mOut) => {
         if (mErr) {
@@ -651,21 +830,28 @@ app.get("/api/download", async (req, res) => {
     };
 
     const cookiePath = await getCookiesPath(url);
+    // Unified flags (v0.1.30) + YouTube extractor args (player_client + PO
+    // token), which /api/download previously had none of.
+    const ytExtractorArgs = isYouTubeUrl(url) ? youtubeExtractorArgs() : null;
     const args = [
       "--user-agent",
-      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36",
+      YTDLP_UA_CHROME,
+      ...YTDLP_COMMON_ARGS,
       "-f",
-      "best[height<=720][ext=mp4]/best[ext=mp4]/best",
+      "best[height<=720][ext=mp4]/best[ext=mp4]/best[height<=720]/best",
       "--merge-output-format",
       "mp4",
-      "--recode-video",
+      // Remux only (v0.1.30): previously --recode-video always re-encoded to
+      // H.264/AAC, which is slow and often blew the Vercel 60s cap. Remux is
+      // a container copy — fast and lossless. If a source codec truly cannot
+      // live in mp4, yt-dlp errors and the failure surfaces with details.
+      "--remux-video",
       "mp4",
-      "--postprocessor-args",
-      "ffmpeg:-c:v libx264 -c:a aac -movflags +faststart",
       "-o",
       downloadTemplate,
       url
     ];
+    if (ytExtractorArgs) args.splice(args.indexOf("-o"), 0, "--extractor-args", ytExtractorArgs);
 
     if (cookiePath) {
       args.unshift("--cookies", cookiePath);
@@ -707,9 +893,14 @@ app.post("/api/transcribe", async (req, res) => {
   try {
     const { url, targetLanguage } = req.body;
     if (!url) return res.status(400).json({ error: "Missing URL" });
+    // One ID per job, so a failover is traceable end-to-end in logs on the
+    // router and on the worker. Only used for routing/logging, never for
+    // dedupe — a job is never retried after Gemini has started.
+    const jobId = `itx_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 
     res.setHeader('Content-Type', 'application/x-ndjson');
     res.setHeader('Transfer-Encoding', 'chunked');
+    res.write(JSON.stringify({ type: 'job', jobId, route: isYouTubeUrl(url) ? 'gemini-direct' : 'yt-dlp' }) + '\n');
 
     const prompt = `
       You are an expert transcriptionist and translator.
@@ -722,17 +913,56 @@ app.post("/api/transcribe", async (req, res) => {
       Output MUST be a valid JSON object with keys: originalText, translatedText, title.
     `;
 
+    // 1) YouTube goes direct to Gemini (same Google umbrella, no yt-dlp).
+    // Public videos only; private/unlisted/over-quota falls back to yt-dlp.
+    if (isYouTubeUrl(url)) {
+      try {
+        res.write(JSON.stringify({ type: 'status', message: 'Sending YouTube URL direct to Gemini...' }) + '\n');
+        const resultData = await transcribeYouTubeDirect(url, prompt);
+        res.write(JSON.stringify({ type: 'result', data: resultData }) + '\n');
+        return res.end();
+      } catch (directErr) {
+        if (!isGeminiYouTubeRejection(directErr)) {
+          console.error("❌ Gemini direct YouTube failed (not a fallback case):", directErr.message);
+          res.write(JSON.stringify({ type: 'error', data: { message: directErr.message || "Gemini direct YouTube failed" } }) + '\n');
+          return res.end();
+        }
+        console.log(`ℹ️ [${jobId}] Gemini direct YouTube rejected (${directErr.message}), falling back to yt-dlp…`);
+        res.write(JSON.stringify({ type: 'log', message: `Gemini direct YouTube unavailable (${directErr.message}), falling back to downloader…` }) + '\n');
+      }
+    }
+
+    // 2) yt-dlp path (all non-YouTube, plus YouTube fallback). On Vercel,
+    // try the TrigKey worker first (health-checked, 4s). tryRemoteTranscribe
+    // only hands over while Gemini has not started; if it handled the job,
+    // res is already ended and we return here.
+    if (isVercel && !IS_WORKER_MODE && ITX_WORKER_URL) {
+      const healthy = await checkWorkerHealth(ITX_WORKER_URL);
+      if (healthy) {
+        const routed = await tryRemoteTranscribe(ITX_WORKER_URL, jobId, url, targetLanguage, res);
+        if (routed.handled) return;
+      } else {
+        res.write(JSON.stringify({ type: 'log', message: 'TrigKey worker unreachable, using local downloader…' }) + '\n');
+      }
+    }
+
+    // 3) Local yt-dlp path.
     console.log("Fetching bytes for platform:", url);
     if (!fs.existsSync(YTDLP_PATH)) {
+      if (isVercel && !IS_WORKER_MODE && RENDER_WORKER_URL) {
+        res.write(JSON.stringify({ type: 'log', message: 'yt-dlp not found locally, trying Render backup…' }) + '\n');
+        const routed = await tryRemoteTranscribe(RENDER_WORKER_URL, jobId, url, targetLanguage, res);
+        if (routed.handled) return;
+      }
       res.write(JSON.stringify({ type: 'error', data: { message: "yt-dlp binary not found on server" } }) + '\n');
       return res.end();
     }
 
     const cookiePath = await getCookiesPath(url);
-    
-    let extractorArgs = "youtube:player_client=web,ios";
-    const poToken = getPoToken("ios");
-    if (poToken) extractorArgs += `;po_token=ios+${poToken}`;
+
+    // YouTube fallback keeps player_client + PO token; other sites get no
+    // youtube extractor args (previously they got them anyway, harmlessly).
+    const ytExtractorArgs = isYouTubeUrl(url) ? youtubeExtractorArgs() : null;
 
     // Download to a real file in the temp dir, never to stdout ("-o -").
     // HLS sources (e.g. X Spaces) make yt-dlp's native downloader write
@@ -762,16 +992,17 @@ app.post("/api/transcribe", async (req, res) => {
     const ytDlpArgs = [
       "-f", "ba[ext=m4a]/ba[ext=aac]/ba/bestaudio/best",
       "--no-playlist",
-      "--extractor-args", extractorArgs,
+      ...YTDLP_COMMON_ARGS,
       "-o", tempAudioTemplate,
       url
     ];
+    if (ytExtractorArgs) ytDlpArgs.splice(ytDlpArgs.indexOf("-o"), 0, "--extractor-args", ytExtractorArgs);
 
     if (cookiePath) ytDlpArgs.unshift("--cookies", cookiePath);
 
     const child = spawn(YTDLP_PATH, ytDlpArgs);
     let stderrData = "";
-    
+
     child.on("error", (err) => {
       cleanupAudio();
       console.error("yt-dlp spawn error:", err);
@@ -790,21 +1021,22 @@ app.post("/api/transcribe", async (req, res) => {
     child.on("close", async (code) => {
       try {
         tempAudioPath = findDownloadedAudio();
-        if (!tempAudioPath) {
+        let stats = null;
+        try { stats = tempAudioPath ? fs.statSync(tempAudioPath) : null; } catch { stats = null; }
+        if (!tempAudioPath || !stats || stats.size === 0) {
           console.error("❌ Failed to fetch media bytes. stderr:", stderrData);
           cleanupAudio();
+          // Last resort, before Gemini has started: the Render backup.
+          // (Only reached when the local download produced nothing.)
+          if (isVercel && !IS_WORKER_MODE && RENDER_WORKER_URL) {
+            res.write(JSON.stringify({ type: 'log', message: 'Local download failed, trying Render backup (may take ~1 min to wake)…' }) + '\n');
+            const routed = await tryRemoteTranscribe(RENDER_WORKER_URL, jobId, url, targetLanguage, res);
+            if (routed.handled) return;
+          }
           res.write(JSON.stringify({ type: 'error', data: { error: "Failed to fetch media bytes", details: stderrData } }) + '\n');
           return res.end();
         }
-        const stats = fs.statSync(tempAudioPath);
         console.log(`📦 Media bytes fetched: ${stats.size} bytes (Exit Code: ${code})`);
-        
-        if (stats.size === 0) {
-          console.error("❌ Failed to fetch media bytes. stderr:", stderrData);
-          cleanupAudio();
-          res.write(JSON.stringify({ type: 'error', data: { error: "Failed to fetch media bytes", details: stderrData } }) + '\n');
-          return res.end();
-        }
 
         res.write(JSON.stringify({ type: 'status', message: 'Processing with Gemini...' }) + '\n');
         console.log("🤖 Sending to Gemini Flash 1.5...");
@@ -813,49 +1045,25 @@ app.post("/api/transcribe", async (req, res) => {
         const audioMimeByExt = { ".m4a": "audio/mp4", ".mp4": "audio/mp4", ".aac": "audio/aac", ".mp3": "audio/mpeg", ".opus": "audio/ogg", ".webm": "audio/webm", ".wav": "audio/wav" };
         const audioMimeType = audioMimeByExt[path.extname(tempAudioPath).toLowerCase()] || "audio/mp4";
 
-        const response = await genAI.models.generateContent({
-          model: "gemini-2.5-flash", 
-          contents: [
-            {
-              role: "user",
-              parts: [
-                { inlineData: { data: audioBase64, mimeType: audioMimeType } },
-                { text: prompt }
-              ]
-            }
-          ],
-          config: {
-            responseMimeType: "application/json",
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                originalText: { type: Type.STRING },
-                translatedText: { type: Type.STRING },
-                title: { type: Type.STRING },
-              },
-              required: ["originalText", "translatedText", "title"],
-            },
-          }
-        });
-        
+        const resultData = await transcribeWithGeminiParts(
+          [{ inlineData: { data: audioBase64, mimeType: audioMimeType } }],
+          prompt
+        );
+
         // Clean up temp file immediately after sending to Gemini
         cleanupAudio();
 
-        const rawText = response.text;
         console.log("✅ Gemini response received");
-        
-        try {
-          const resultData = JSON.parse(rawText);
-          res.write(JSON.stringify({ type: 'result', data: resultData }) + '\n');
-        } catch (parseErr) {
-          console.error("❌ Failed to parse Gemini JSON output:", rawText);
-          res.write(JSON.stringify({ type: 'error', data: { message: "AI returned invalid JSON formatting", details: rawText } }) + '\n');
-        }
+        res.write(JSON.stringify({ type: 'result', data: resultData }) + '\n');
         res.end();
       } catch (geminiErr) {
         console.error("❌ Gemini Processing Error:", geminiErr);
         cleanupAudio();
-        res.write(JSON.stringify({ type: 'error', data: { message: geminiErr.message || "Gemini processing failed" } }) + '\n');
+        if (geminiErr.rawText) {
+          res.write(JSON.stringify({ type: 'error', data: { message: "AI returned invalid JSON formatting", details: geminiErr.rawText } }) + '\n');
+        } else {
+          res.write(JSON.stringify({ type: 'error', data: { message: geminiErr.message || "Gemini processing failed" } }) + '\n');
+        }
         res.end();
       }
     });
