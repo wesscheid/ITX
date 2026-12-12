@@ -36,6 +36,7 @@ const cors = require("cors");
 const { exec, spawn } = require("child_process");
 const { GoogleGenAI, Type } = require("@google/genai");
 const admin = require("firebase-admin");
+const crypto = require("crypto");
 
 const app = express();
 const PORT = process.env.PORT || 10000;
@@ -297,6 +298,107 @@ async function saveCookiesToFirestore(platform, cookies) {
   }
 }
 
+
+// ---------- Transcription history (Firestore canonical store) ----------
+const HISTORY_TOKEN = process.env.ITX_HISTORY_TOKEN || "";
+
+function platformFromUrl(url) {
+  try {
+    const host = new URL(url).hostname.replace(/^www\./, "").toLowerCase();
+    if (host.includes("youtube.com") || host.includes("youtu.be")) return "YouTube";
+    if (host.includes("instagram.com")) return "Instagram";
+    if (host.includes("tiktok.com")) return "TikTok";
+    if (host.includes("x.com") || host.includes("twitter.com")) return "X (Twitter)";
+    if (host.includes("facebook.com")) return "Facebook";
+    return host;
+  } catch { return "Link"; }
+}
+
+async function saveHistory(entry) {
+  if (!db) return false;
+  try {
+    const id = entry.id || `itx_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    await db.collection("transcriptions").doc(id).set({
+      sourceUrl: entry.sourceUrl || "",
+      title: entry.title || "Untitled transcription",
+      platform: entry.platform || platformFromUrl(entry.sourceUrl),
+      createdAt: admin.firestore.FieldValue.serverTimestamp(),
+      host: HOST_LABEL,
+      route: entry.route || "",
+      model: entry.model || "gemini-2.5-flash",
+      durationSeconds: entry.durationSeconds ?? null,
+      status: entry.status || "complete",
+      targetLanguage: entry.targetLanguage || "English",
+      originalText: entry.originalText || "",
+      translatedText: entry.translatedText || "",
+      transcript: entry.translatedText || entry.originalText || "",
+      segments: Array.isArray(entry.segments) ? entry.segments.slice(0, 2000) : [],
+      error: entry.error ? String(entry.error).slice(0, 2000) : null,
+    }, { merge: true });
+    return true;
+  } catch (e) {
+    console.error("History save failed:", e.message);
+    return false;
+  }
+}
+
+function requireHistoryAuth(req, res, next) {
+  if (!db || !HISTORY_TOKEN) {
+    return res.status(503).json({ error: "History is not configured on this host" });
+  }
+  const supplied = String(req.get("x-itx-history-token") || "");
+  const a = Buffer.from(supplied);
+  const b = Buffer.from(HISTORY_TOKEN);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    return res.status(401).json({ error: "Unauthorized history request" });
+  }
+  return next();
+}
+
+function serializeHistoryDoc(doc) {
+  const d = doc.data() || {};
+  return {
+    id: doc.id,
+    ...d,
+    createdAt: d.createdAt && d.createdAt.toDate ? d.createdAt.toDate().toISOString() : d.createdAt || null,
+  };
+}
+
+app.get("/api/history", requireHistoryAuth, async (req, res) => {
+  try {
+    const limit = Math.min(Math.max(parseInt(req.query.limit || "100", 10) || 100, 1), 200);
+    const q = String(req.query.q || "").trim().toLowerCase();
+    const snap = await db.collection("transcriptions").orderBy("createdAt", "desc").limit(200).get();
+    let items = snap.docs.map(serializeHistoryDoc);
+    if (q) {
+      items = items.filter((i) => [i.title, i.sourceUrl, i.platform, i.transcript, i.originalText]
+        .join(" ").toLowerCase().includes(q));
+    }
+    res.json({ items: items.slice(0, limit) });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+app.get("/api/history/:id", requireHistoryAuth, async (req, res) => {
+  try {
+    const doc = await db.collection("transcriptions").doc(req.params.id).get();
+    if (!doc.exists) return res.status(404).json({ error: "History item not found" });
+    res.json({ item: serializeHistoryDoc(doc) });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+app.delete("/api/history/:id", requireHistoryAuth, async (req, res) => {
+  try {
+    await db.collection("transcriptions").doc(req.params.id).delete();
+    res.json({ status: "deleted", id: req.params.id });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
 // ---------- yt-dlp & ffmpeg PATH ----------
 const isWin = process.platform === "win32";
 const isVercel = !!process.env.VERCEL;
@@ -406,6 +508,7 @@ app.get("/api/health", (req, res) => {
     workerMode: IS_WORKER_MODE,
     hostLabel: HOST_LABEL,
     remoteWorkersConfigured: Boolean(ITX_WORKER_URL || RENDER_WORKER_URL),
+    historyConfigured: Boolean(db && HISTORY_TOKEN),
     updateLog,
     binContents: binFiles,
     cwd: process.cwd(),
@@ -926,12 +1029,14 @@ app.post("/api/transcribe", async (req, res) => {
       try {
         res.write(JSON.stringify({ type: 'status', message: `[${HOST_LABEL}] Sending YouTube URL direct to Gemini...` }) + '\n');
         const resultData = await transcribeYouTubeDirect(url, prompt);
+        await saveHistory({ id: jobId, sourceUrl: url, route: 'gemini-direct', targetLanguage, ...resultData });
         res.write(JSON.stringify({ type: 'log', message: `[${HOST_LABEL}] Completed via gemini-direct` }) + '\n');
         res.write(JSON.stringify({ type: 'result', data: resultData }) + '\n');
         return res.end();
       } catch (directErr) {
         if (!isGeminiYouTubeRejection(directErr)) {
           console.error("❌ Gemini direct YouTube failed (not a fallback case):", directErr.message);
+          await saveHistory({ id: jobId, sourceUrl: url, route: 'gemini-direct', targetLanguage, status: 'error', error: directErr.message });
           res.write(JSON.stringify({ type: 'error', data: { message: directErr.message || "Gemini direct YouTube failed" } }) + '\n');
           return res.end();
         }
@@ -1042,6 +1147,7 @@ app.post("/api/transcribe", async (req, res) => {
             const routed = await tryRemoteTranscribe(RENDER_WORKER_URL, 'Render', jobId, url, targetLanguage, res);
             if (routed.handled) return;
           }
+          await saveHistory({ id: jobId, sourceUrl: url, route: 'yt-dlp', targetLanguage, status: 'error', error: 'Failed to fetch media bytes' });
           res.write(JSON.stringify({ type: 'error', data: { error: "Failed to fetch media bytes", details: stderrData } }) + '\n');
           return res.end();
         }
@@ -1063,11 +1169,13 @@ app.post("/api/transcribe", async (req, res) => {
         cleanupAudio();
 
         console.log("✅ Gemini response received");
+        await saveHistory({ id: jobId, sourceUrl: url, route: 'yt-dlp', targetLanguage, ...resultData });
         res.write(JSON.stringify({ type: 'log', message: `[${HOST_LABEL}] Completed via yt-dlp` }) + '\n');
         res.write(JSON.stringify({ type: 'result', data: resultData }) + '\n');
         res.end();
       } catch (geminiErr) {
         console.error("❌ Gemini Processing Error:", geminiErr);
+        await saveHistory({ id: jobId, sourceUrl: url, route: 'yt-dlp', targetLanguage, status: 'error', error: geminiErr.message });
         cleanupAudio();
         if (geminiErr.rawText) {
           res.write(JSON.stringify({ type: 'error', data: { message: "AI returned invalid JSON formatting", details: geminiErr.rawText } }) + '\n');

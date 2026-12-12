@@ -6,6 +6,7 @@ import ProcessingState from './components/ProcessingState';
 import ResultCard from './components/ResultCard';
 import LogConsole from './components/LogConsole';
 import SettingsModal from './components/SettingsModal';
+import HistoryPanel from './components/HistoryPanel';
 import { SUPPORTED_LANGUAGES, AppStatus, ProcessingResult, ProcessingProgress } from './types';
 import { fileToBase64, validateFile, processFileInChunks, chunksToBlob } from './utils/fileHelpers';
 import { translateVideo, translateVideoStream, transcribeUrl } from './services/geminiService';
@@ -14,7 +15,7 @@ import { fetchVideoFromUrl, DownloaderError } from './services/videoDownloaderSe
 const App: React.FC = () => {
   const [status, setStatus] = useState<AppStatus>(AppStatus.IDLE);
   const [selectedLanguage, setSelectedLanguage] = useState<string>('English');
-  const [activeTab, setActiveTab] = useState<'upload' | 'url'>('url');
+  const [activeTab, setActiveTab] = useState<'upload' | 'url' | 'history'>('url');
   const [result, setResult] = useState<ProcessingResult | null>(null);
   const [errorMsg, setErrorMsg] = useState<DownloaderError | null>(null);
   const [isDark, setIsDark] = useState<boolean>(false);
@@ -242,10 +243,22 @@ const App: React.FC = () => {
                 >
                   Upload File
                 </button>
+                <button
+                  onClick={() => setActiveTab('history')}
+                  className={`w-full rounded-lg py-2.5 text-sm font-medium leading-5 ring-white ring-opacity-60 ring-offset-2 ring-offset-purple-400 focus:outline-none focus:ring-2 ${
+                    activeTab === 'history'
+                      ? 'bg-white dark:bg-slate-600 text-purple-700 dark:text-purple-300 shadow'
+                      : 'text-slate-500 dark:text-slate-400 hover:bg-white/[0.12] hover:text-purple-600'
+                  }`}
+                >
+                  History
+                </button>
               </div>
 
               {activeTab === 'url' ? (
                 <UrlInput onUrlSubmit={handleUrlSubmit} disabled={false} />
+              ) : activeTab === 'history' ? (
+                <HistoryPanel />
               ) : (
                  <FileUpload onFileSelect={handleFileSelect} disabled={false} />
               )}
