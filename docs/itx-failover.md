@@ -72,3 +72,21 @@ curl -N -X POST https://itx.was80.me/api/transcribe \
 # Non-YouTube: first lines should show the worker being tried (or the local
 # downloader, if ITX_WORKER_URL is unset).
 ```
+
+## Transcription history (v0.1.31)
+
+Completed transcriptions are written to Firestore `transcriptions/{jobId}`
+(source URL, title, platform, host/route, model, status, original/translated
+text). The host that completes the job writes the record, so Vercel-direct,
+Vercel-local, TrigKey, and Render completions all land in the same history.
+Final failures are logged with `status:"error"`.
+
+History reads/deletes (`GET/DELETE /api/history[/:id]`) require header
+`x-itx-history-token` matching `ITX_HISTORY_TOKEN`; without Firebase or the
+token they return 503. Set `FIREBASE_SERVICE_ACCOUNT` and
+`ITX_HISTORY_TOKEN` on Vercel and on workers. The History tab stores the
+token in browser localStorage only.
+
+TrigKey backup mirror: `node scripts/export-history.cjs` exports Firestore
+history to `ITX_HISTORY_BACKUP_DIR` (default `E:\iCloudDrive\ITX History` on
+Windows) as Markdown + JSON, one pair per transcription under `YYYY-MM/`.
