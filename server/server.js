@@ -149,7 +149,7 @@ const IS_WORKER_MODE = process.env.ITX_WORKER_MODE === "true";
 // Friendly host name for verbose logs, so it's clear which instance handled
 // a request: Vercel (router), TrigKey (primary worker), Render (backup).
 const HOST_LABEL = process.env.ITX_HOST_LABEL || (IS_WORKER_MODE ? "Worker" : process.env.VERCEL ? "Vercel" : "Local");
-const WORKER_HEALTH_TIMEOUT_MS = 4000;
+const WORKER_HEALTH_TIMEOUT_MS = 10000;
 let workerHealthCache = { ok: false, at: 0 };
 
 async function checkWorkerHealth(baseUrl) {
@@ -457,6 +457,24 @@ if (isVercel && !isWin) {
 }
 
 // ---------- Health ----------
+// Cache the yt-dlp version: spawning `yt-dlp --version` (Python startup)
+// takes seconds on the TrigKey and made /api/health slower than the
+// router's health-check timeout, causing spurious "worker unreachable".
+let cachedYtDlpVersion = null;
+function getYtDlpVersion() {
+  if (cachedYtDlpVersion === null) {
+    try {
+      cachedYtDlpVersion = require("child_process")
+        .execSync(`"${YTDLP_PATH}" --version`)
+        .toString()
+        .trim();
+    } catch (e) {
+      cachedYtDlpVersion = `Error: ${e.message}`;
+    }
+  }
+  return cachedYtDlpVersion;
+}
+
 app.get("/api/health", (req, res) => {
   const exists = fs.existsSync(YTDLP_PATH);
   let version = "missing";
@@ -472,6 +490,7 @@ app.get("/api/health", (req, res) => {
         .toString()
         .trim();
       console.log("✅ yt-dlp update output:", updateLog);
+      cachedYtDlpVersion = null; // version may have changed; recompute below
     } catch (uErr) {
       updateLog = `Update error: ${uErr.message}`;
       console.error("❌ yt-dlp update failed:", uErr.message);
@@ -487,14 +506,7 @@ app.get("/api/health", (req, res) => {
   }
 
   if (exists) {
-    try {
-      version = require("child_process")
-        .execSync(`"${YTDLP_PATH}" --version`)
-        .toString()
-        .trim();
-    } catch (e) {
-      version = `Error: ${e.message}`;
-    }
+    version = getYtDlpVersion();
   }
   
   res.json({
