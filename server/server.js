@@ -177,7 +177,7 @@ async function checkWorkerHealth(baseUrl) {
 // was received): the caller may fail over. Remote 'error' lines are held back
 // until we know we will not fail over, so the frontend never sees an error
 // for an attempt that is about to be retried elsewhere.
-async function tryRemoteTranscribe(baseUrl, label, jobId, url, targetLanguage, res) {
+async function tryRemoteTranscribe(baseUrl, label, jobId, url, targetLanguage, res, captionPromise) {
   const headers = { "Content-Type": "application/json", "x-itx-job-id": jobId };
   if (WORKER_SHARED_SECRET) headers["x-itx-worker-secret"] = WORKER_SHARED_SECRET;
   res.write(JSON.stringify({ type: "log", message: `[${HOST_LABEL}] Routing to ${label} worker…` }) + "\n");
@@ -202,13 +202,26 @@ async function tryRemoteTranscribe(baseUrl, label, jobId, url, targetLanguage, r
   let geminiStarted = false;
   let gotResult = false;
   let heldErrorLine = null;
-  const handleLine = (line) => {
+  const handleLine = async (line) => {
     if (!line.trim()) return;
     let msg = null;
     try { msg = JSON.parse(line); } catch { /* forward unparsable lines as-is */ }
     if (msg && msg.type === "error") { heldErrorLine = line; return; }
     if (msg && (msg.type === "status" || msg.type === "result")) geminiStarted = true;
-    if (msg && msg.type === "result") gotResult = true;
+    if (msg && msg.type === "result") {
+      gotResult = true;
+      // Router-level caption: attach even if the worker predates the
+      // caption feature, so the result + history always carry it.
+      if (captionPromise && msg.data && !msg.data.caption) {
+        const captionMeta = await captionPromise;
+        if (captionMeta && captionMeta.caption) {
+          msg.data = { ...msg.data, ...captionMeta, sourceUrl: url };
+          await saveCaptionToHistory(jobId, captionMeta);
+          res.write(JSON.stringify(msg) + "\n");
+          return;
+        }
+      }
+    }
     res.write(line + "\n");
   };
   try {
@@ -216,9 +229,9 @@ async function tryRemoteTranscribe(baseUrl, label, jobId, url, targetLanguage, r
       buf += Buffer.from(chunk).toString("utf8");
       const lines = buf.split("\n");
       buf = lines.pop() || "";
-      for (const line of lines) handleLine(line);
+      for (const line of lines) await handleLine(line);
     }
-    if (buf.trim()) handleLine(buf);
+    if (buf.trim()) await handleLine(buf);
   } catch (e) {
     console.error(`❌ [${label}] Worker stream failed:`, e.message);
     if (geminiStarted) {
@@ -341,6 +354,24 @@ async function saveHistory(entry) {
     return true;
   } catch (e) {
     console.error("History save failed:", e.message);
+    return false;
+  }
+}
+
+// Partial history update: attach caption fields without clobbering the
+// worker-saved record (used when the Vercel router fetched the caption
+// for a job a remote worker transcribed).
+async function saveCaptionToHistory(id, meta) {
+  if (!db || !meta || !meta.caption) return false;
+  try {
+    await db.collection("transcriptions").doc(id).set({
+      caption: String(meta.caption).slice(0, 20000),
+      captionAuthor: meta.captionAuthor || "",
+      captionDate: meta.captionDate || "",
+    }, { merge: true });
+    return true;
+  } catch (e) {
+    console.error("Caption history save failed:", e.message);
     return false;
   }
 }
@@ -1142,7 +1173,7 @@ app.post("/api/transcribe", async (req, res) => {
     if (isVercel && !IS_WORKER_MODE && ITX_WORKER_URL) {
       const healthy = await checkWorkerHealth(ITX_WORKER_URL);
       if (healthy) {
-        const routed = await tryRemoteTranscribe(ITX_WORKER_URL, 'TrigKey', jobId, url, targetLanguage, res);
+        const routed = await tryRemoteTranscribe(ITX_WORKER_URL, 'TrigKey', jobId, url, targetLanguage, res, fetchCaptionMeta(url));
         if (routed.handled) return;
       } else {
         res.write(JSON.stringify({ type: 'log', message: `[${HOST_LABEL}] TrigKey worker unreachable, using local downloader…` }) + '\n');
@@ -1154,7 +1185,7 @@ app.post("/api/transcribe", async (req, res) => {
     if (!fs.existsSync(YTDLP_PATH)) {
       if (isVercel && !IS_WORKER_MODE && RENDER_WORKER_URL) {
         res.write(JSON.stringify({ type: 'log', message: `[${HOST_LABEL}] yt-dlp not found locally, trying Render backup…` }) + '\n');
-        const routed = await tryRemoteTranscribe(RENDER_WORKER_URL, 'Render', jobId, url, targetLanguage, res);
+        const routed = await tryRemoteTranscribe(RENDER_WORKER_URL, 'Render', jobId, url, targetLanguage, res, fetchCaptionMeta(url));
         if (routed.handled) return;
       }
       res.write(JSON.stringify({ type: 'error', data: { message: "yt-dlp binary not found on server" } }) + '\n');
@@ -1235,7 +1266,7 @@ app.post("/api/transcribe", async (req, res) => {
           // (Only reached when the local download produced nothing.)
           if (isVercel && !IS_WORKER_MODE && RENDER_WORKER_URL) {
             res.write(JSON.stringify({ type: 'log', message: `[${HOST_LABEL}] Local download failed, trying Render backup (may take ~1 min to wake)…` }) + '\n');
-            const routed = await tryRemoteTranscribe(RENDER_WORKER_URL, 'Render', jobId, url, targetLanguage, res);
+            const routed = await tryRemoteTranscribe(RENDER_WORKER_URL, 'Render', jobId, url, targetLanguage, res, fetchCaptionMeta(url));
             if (routed.handled) return;
           }
           await saveHistory({ id: jobId, sourceUrl: url, route: 'yt-dlp', targetLanguage, status: 'error', error: 'Failed to fetch media bytes' });
