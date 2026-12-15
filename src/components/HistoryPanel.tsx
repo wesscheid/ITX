@@ -14,6 +14,9 @@ interface HistoryItem {
   originalText?: string;
   translatedText?: string;
   transcript?: string;
+  caption?: string;
+  captionAuthor?: string;
+  captionDate?: string;
   error?: string | null;
   segments?: Array<{ start?: number; end?: number; text?: string }>;
 }
@@ -107,11 +110,30 @@ const HistoryPanel: React.FC = () => {
           <pre className="whitespace-pre-wrap max-h-80 overflow-y-auto rounded bg-slate-50 dark:bg-slate-900 p-3 text-sm text-slate-700 dark:text-slate-300">
             {textFor(selected) || '(no transcript text)'}
           </pre>
+          {selected.caption && (
+            <div>
+              <h4 className="text-sm font-bold text-pink-500 dark:text-pink-400 uppercase tracking-wider mb-2">
+                Post Caption{selected.captionAuthor ? ` — ${selected.captionAuthor}` : ''}
+              </h4>
+              <pre className="whitespace-pre-wrap max-h-80 overflow-y-auto rounded bg-pink-50/50 dark:bg-slate-900 p-3 text-sm text-slate-700 dark:text-slate-300">
+                {selected.caption}
+              </pre>
+            </div>
+          )}
           <div className="flex flex-wrap gap-2">
             <button className="px-3 py-1.5 rounded bg-slate-600 text-white"
               onClick={() => void navigator.clipboard.writeText(textFor(selected))}>Copy</button>
             <button className="px-3 py-1.5 rounded bg-slate-600 text-white"
               onClick={() => downloadTextFile(textFor(selected), `${fileBase(selected)}.txt`)}>Download .txt</button>
+            {selected.caption && (
+              <button className="px-3 py-1.5 rounded bg-pink-600 text-white"
+                onClick={() => downloadTextFile(
+                  [`# ${selected.title || 'Post caption'}`,
+                   selected.captionAuthor ? `Author: ${selected.captionAuthor}` : '',
+                   selected.sourceUrl ? `Source: ${selected.sourceUrl}` : '',
+                   '', selected.caption].filter(Boolean).join('\n'),
+                  `${fileBase(selected)}-caption.md`)}>Download caption note</button>
+            )}
             {!!selected.segments?.length && (
               <button className="px-3 py-1.5 rounded bg-slate-600 text-white" onClick={() => {
                 const srt = selected.segments!.map((seg, i) =>
