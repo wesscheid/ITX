@@ -329,6 +329,9 @@ async function saveHistory(entry) {
       durationSeconds: entry.durationSeconds ?? null,
       status: entry.status || "complete",
       targetLanguage: entry.targetLanguage || "English",
+      caption: entry.caption ? String(entry.caption).slice(0, 20000) : "",
+      captionAuthor: entry.captionAuthor || "",
+      captionDate: entry.captionDate || "",
       originalText: entry.originalText || "",
       translatedText: entry.translatedText || "",
       transcript: entry.translatedText || entry.originalText || "",
@@ -371,7 +374,7 @@ app.get("/api/history", requireHistoryAuth, async (req, res) => {
     const snap = await db.collection("transcriptions").orderBy("createdAt", "desc").limit(200).get();
     let items = snap.docs.map(serializeHistoryDoc);
     if (q) {
-      items = items.filter((i) => [i.title, i.sourceUrl, i.platform, i.transcript, i.originalText]
+      items = items.filter((i) => [i.title, i.sourceUrl, i.platform, i.transcript, i.originalText, i.caption, i.captionAuthor]
         .join(" ").toLowerCase().includes(q));
     }
     res.json({ items: items.slice(0, limit) });
@@ -819,6 +822,68 @@ async function getCookiesPath(targetUrl) {
 //  GENERIC DOWNLOADER
 // ======================================================
 
+
+// ---------- Post caption (yt-dlp description metadata) ----------
+// Creators often put the main point in the post caption (Facebook /
+// Instagram / TikTok / YouTube description). yt-dlp's -J metadata carries
+// it as `description`; fetch it alongside transcription so the result and
+// history include a readable caption note. Never throws: caption is a
+// bonus, transcription must not fail because metadata did.
+const captionCache = new Map(); // url -> { at, promise }
+
+async function resolveShareUrl(url) {
+  if (!/facebook\.com\/share\//i.test(url)) return url;
+  try {
+    const r = await fetch(url, {
+      redirect: "follow",
+      headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36" },
+    });
+    return r.url || url;
+  } catch { return url; }
+}
+
+function fetchCaptionMeta(rawUrl) {
+  const cached = captionCache.get(rawUrl);
+  if (cached && Date.now() - cached.at < CACHE_TTL) return cached.promise;
+  const promise = (async () => {
+    try {
+      if (!fs.existsSync(YTDLP_PATH)) return {};
+      const url = await resolveShareUrl(rawUrl);
+      const cookiePath = await getCookiesPath(url);
+      const args = [...YTDLP_COMMON_ARGS, "--no-playlist", "--skip-download", "-J", url];
+      if (isYouTubeUrl(url)) args.splice(args.indexOf("-J"), 0, "--extractor-args", youtubeExtractorArgs());
+      if (cookiePath) args.unshift("--cookies", cookiePath);
+      const stdout = await new Promise((resolve) => {
+        const child = spawn(YTDLP_PATH, args);
+        let out = "";
+        const timer = setTimeout(() => { try { child.kill(); } catch {} resolve(""); }, 45000);
+        child.stdout.on("data", (d) => { out += d.toString(); });
+        child.on("error", () => { clearTimeout(timer); resolve(""); });
+        child.on("close", () => { clearTimeout(timer); resolve(out); });
+      });
+      if (!stdout.trim()) return {};
+      const data = JSON.parse(stdout);
+      let captionDate = "";
+      if (data.timestamp) captionDate = new Date(data.timestamp * 1000).toISOString();
+      else if (/^\d{8}$/.test(data.upload_date || "")) {
+        const d = data.upload_date;
+        captionDate = `${d.slice(0, 4)}-${d.slice(4, 6)}-${d.slice(6, 8)}`;
+      }
+      return {
+        caption: String(data.description || "").trim().slice(0, 20000),
+        captionAuthor: data.uploader || data.channel || "",
+        captionDate,
+        captionTitle: data.title || "",
+      };
+    } catch (e) {
+      console.log("Caption metadata unavailable:", e.message);
+      return {};
+    }
+  })();
+  captionCache.set(rawUrl, { at: Date.now(), promise });
+  return promise;
+}
+
 // ---------- RESOLVE METADATA (Preview) ----------
 app.get("/api/resolve", async (req, res) => {
   try {
@@ -843,6 +908,7 @@ app.get("/api/resolve", async (req, res) => {
 
     const cookiePath = await getCookiesPath(cleanUrl);
     const cookieArg = cookiePath ? `--cookies "${cookiePath}"` : "";
+    const captionPromise = fetchCaptionMeta(cleanUrl);
 
     // Unified flags (v0.1.30): retries on every yt-dlp call, same YouTube
     // extractor args (incl. PO token) on both the fast path and the -J fallback.
@@ -855,14 +921,19 @@ app.get("/api/resolve", async (req, res) => {
     // 1. Try to get direct URL first (faster for some sites)
     const cmd = `"${YTDLP_PATH}" ${commonArgs} --user-agent "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1" ${cookieArg} ${extractorArgs} --get-url -f "best[height<=720][vcodec!='none'][acodec!='none']/best" "${cleanUrl.replace(/"/g, '\"')}"`;
 
-    exec(cmd, { timeout: 30000, maxBuffer: 10 * 1024 * 1024 }, (err, stdout, stderr) => {
+    exec(cmd, { timeout: 30000, maxBuffer: 10 * 1024 * 1024 }, async (err, stdout, stderr) => {
       if (!err && stdout.trim()) {
+        const captionMeta = await captionPromise;
         const data = {
           type: "video",
           can_preview: true,
           preview_url: stdout.trim(),
           download_url: `/api/download?url=${encodeURIComponent(cleanUrl)}`,
-          title: "Video Media" 
+          title: captionMeta.captionTitle || "Video Media",
+          username: captionMeta.captionAuthor || "unknown",
+          caption: captionMeta.caption || "",
+          captionAuthor: captionMeta.captionAuthor || "",
+          captionDate: captionMeta.captionDate || ""
         };
         metadataCache.set(cleanUrl, { data, timestamp: Date.now() });
         return res.json(data);
@@ -894,7 +965,10 @@ app.get("/api/resolve", async (req, res) => {
             username: data.uploader || data.channel || "unknown",
             title: data.title || "Video Media",
             is_youtube: data.extractor_key === 'Youtube',
-            duration: data.duration
+            duration: data.duration,
+            caption: String(data.description || "").trim().slice(0, 20000),
+            captionAuthor: data.uploader || data.channel || "",
+            captionDate: data.timestamp ? new Date(data.timestamp * 1000).toISOString() : ""
           };
 
           metadataCache.set(cleanUrl, { data: responseData, timestamp: Date.now() });
@@ -1040,7 +1114,11 @@ app.post("/api/transcribe", async (req, res) => {
     if (isYouTubeUrl(url)) {
       try {
         res.write(JSON.stringify({ type: 'status', message: `[${HOST_LABEL}] Sending YouTube URL direct to Gemini...` }) + '\n');
-        const resultData = await transcribeYouTubeDirect(url, prompt);
+        const [directData, captionMeta] = await Promise.all([
+          transcribeYouTubeDirect(url, prompt),
+          fetchCaptionMeta(url),
+        ]);
+        const resultData = { ...directData, ...captionMeta, sourceUrl: url };
         await saveHistory({ id: jobId, sourceUrl: url, route: 'gemini-direct', targetLanguage, ...resultData });
         res.write(JSON.stringify({ type: 'log', message: `[${HOST_LABEL}] Completed via gemini-direct` }) + '\n');
         res.write(JSON.stringify({ type: 'result', data: resultData }) + '\n');
@@ -1084,6 +1162,7 @@ app.post("/api/transcribe", async (req, res) => {
     }
 
     res.write(JSON.stringify({ type: 'log', message: `[${HOST_LABEL}] Handling locally with yt-dlp…` }) + '\n');
+    const captionPromise = fetchCaptionMeta(url);
     const cookiePath = await getCookiesPath(url);
 
     // YouTube fallback keeps player_client + PO token; other sites get no
@@ -1172,10 +1251,12 @@ app.post("/api/transcribe", async (req, res) => {
         const audioMimeByExt = { ".m4a": "audio/mp4", ".mp4": "audio/mp4", ".aac": "audio/aac", ".mp3": "audio/mpeg", ".opus": "audio/ogg", ".webm": "audio/webm", ".wav": "audio/wav" };
         const audioMimeType = audioMimeByExt[path.extname(tempAudioPath).toLowerCase()] || "audio/mp4";
 
-        const resultData = await transcribeWithGeminiParts(
+        const geminiData = await transcribeWithGeminiParts(
           [{ inlineData: { data: audioBase64, mimeType: audioMimeType } }],
           prompt
         );
+        const captionMeta = await captionPromise;
+        const resultData = { ...geminiData, ...captionMeta, sourceUrl: url };
 
         // Clean up temp file immediately after sending to Gemini
         cleanupAudio();

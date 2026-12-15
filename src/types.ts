@@ -12,6 +12,9 @@ export interface ProcessingResult {
   translatedText: string;
   language: string;
   sourceUrl?: string;
+  caption?: string;
+  captionAuthor?: string;
+  captionDate?: string;
   videoUrl?: string;
   videoBlob?: Blob;
 }

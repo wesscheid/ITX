@@ -9,6 +9,7 @@ interface ResultCardProps {
 
 const ResultCard: React.FC<ResultCardProps> = ({ result, onReset }) => {
   const [copied, setCopied] = useState(false);
+  const [captionCopied, setCaptionCopied] = useState(false);
   const [canShare, setCanShare] = useState(false);
   const [isDownloading, setIsDownloading] = useState(false);
 
@@ -75,6 +76,25 @@ const ResultCard: React.FC<ResultCardProps> = ({ result, onReset }) => {
       setTimeout(() => setCopied(false), 2000);
     } catch (err) {
       console.error('Failed to copy', err);
+    }
+  };
+
+  const captionNote = () => {
+    const lines = [`# ${result.title || 'Post caption'}`];
+    if (result.captionAuthor) lines.push(`Author: ${result.captionAuthor}`);
+    if (result.captionDate) lines.push(`Date: ${new Date(result.captionDate).toLocaleDateString()}`);
+    if (result.sourceUrl || result.videoUrl) lines.push(`Source: ${result.sourceUrl || result.videoUrl}`);
+    lines.push('', result.caption || '');
+    return lines.join('\n');
+  };
+
+  const handleCopyCaption = async () => {
+    try {
+      await navigator.clipboard.writeText(captionNote());
+      setCaptionCopied(true);
+      setTimeout(() => setCaptionCopied(false), 2000);
+    } catch (err) {
+      console.error('Failed to copy caption', err);
     }
   };
 
@@ -196,6 +216,39 @@ const ResultCard: React.FC<ResultCardProps> = ({ result, onReset }) => {
           </div>
         )}
       </div>
+
+      {result.caption && (
+        <div className="p-6 border-t border-slate-100 dark:border-slate-700">
+          <div className="flex items-center justify-between mb-3">
+            <h3 className="text-sm font-bold text-pink-500 dark:text-pink-400 uppercase tracking-wider">
+              Post Caption
+            </h3>
+            <div className="flex gap-2">
+              <button
+                onClick={handleCopyCaption}
+                className="text-xs px-2.5 py-1 rounded-md border border-slate-200 dark:border-slate-600 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700 transition-colors"
+              >
+                {captionCopied ? 'Copied!' : 'Copy caption'}
+              </button>
+              <button
+                onClick={() => downloadTextFile(captionNote(), `${result.title.replace(/[^a-z0-9]/gi, '_').toLowerCase()}-caption.md`)}
+                className="text-xs px-2.5 py-1 rounded-md bg-pink-600 hover:bg-pink-700 text-white transition-colors"
+              >
+                Download note
+              </button>
+            </div>
+          </div>
+          {(result.captionAuthor || result.captionDate) && (
+            <p className="text-xs text-slate-500 dark:text-slate-400 mb-2">
+              {[result.captionAuthor, result.captionDate ? new Date(result.captionDate).toLocaleDateString() : '']
+                .filter(Boolean).join(' · ')}
+            </p>
+          )}
+          <div className="bg-pink-50/50 dark:bg-slate-900 rounded-lg p-4 max-h-80 overflow-y-auto custom-scrollbar border border-pink-100 dark:border-slate-800 text-slate-700 dark:text-slate-300 whitespace-pre-wrap leading-relaxed">
+            {result.caption}
+          </div>
+        </div>
+      )}
 
       {/* Footer Action */}
       <div className="bg-slate-50 dark:bg-slate-800/50 border-t border-slate-100 dark:border-slate-700 p-4 flex justify-center">
