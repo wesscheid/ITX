@@ -8,6 +8,8 @@ interface UrlInputProps {
 
 const UrlInput: React.FC<UrlInputProps> = ({ onUrlSubmit, disabled }) => {
   const [url, setUrl] = useState('');
+  const [downloadState, setDownloadState] = useState<'idle' | 'preparing' | 'done' | 'error'>('idle');
+  const [downloadError, setDownloadError] = useState('');
 
   const checkClipboard = useCallback(async () => {
     try {
@@ -45,6 +47,56 @@ const UrlInput: React.FC<UrlInputProps> = ({ onUrlSubmit, disabled }) => {
     }
   };
 
+  // Download the video only, without transcribing. Reuses the same
+  // /api/download endpoint as the post-transcription Download Video button
+  // (yt-dlp best <=720p mp4, remuxed; cookies honored server-side).
+  const handleDownloadVideo = async () => {
+    const target = url.trim();
+    if (!target || downloadState === 'preparing') return;
+    setDownloadState('preparing');
+    setDownloadError('');
+    try {
+      // Best-effort title for the filename; never block the download on it.
+      let title = '';
+      try {
+        const meta = await fetch(`/api/resolve?url=${encodeURIComponent(target)}`);
+        if (meta.ok) {
+          const data = await meta.json();
+          if (data.title && data.title !== 'Video Media') title = data.title;
+        }
+      } catch { /* filename falls back to video.mp4 */ }
+      const titleParam = title ? `&title=${encodeURIComponent(title)}` : '';
+      const response = await fetch(`/api/download?url=${encodeURIComponent(target)}${titleParam}`);
+      if (!response.ok) {
+        let message = `Download failed (${response.status})`;
+        try {
+          const data = await response.json();
+          if (data.error) message = data.error;
+        } catch { /* keep status message */ }
+        if (response.status === 504) {
+          message = 'Download timed out — the server has a ~60s limit, so long or large videos may not finish.';
+        }
+        throw new Error(message);
+      }
+      const blob = await response.blob();
+      const disposition = response.headers.get('Content-Disposition') || '';
+      const match = disposition.match(/filename="([^"]+)"/);
+      const filename = match ? match[1] : 'video.mp4';
+      const objectUrl = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = objectUrl;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 4000);
+      setDownloadState('done');
+      setTimeout(() => setDownloadState('idle'), 4000);
+    } catch (err) {
+      setDownloadState('error');
+      setDownloadError(err instanceof Error ? err.message : 'Download failed');
+    }
+  };
   const handlePaste = async () => {
     try {
       const text = await navigator.clipboard.readText();
@@ -71,7 +123,7 @@ const UrlInput: React.FC<UrlInputProps> = ({ onUrlSubmit, disabled }) => {
               required
               placeholder="Insert video link here..."
               value={url}
-              onChange={(e) => setUrl(e.target.value)}
+              onChange={(e) => { setUrl(e.target.value); setDownloadState('idle'); setDownloadError(''); }}
               disabled={disabled}
               className="w-full bg-transparent text-white pl-4 pr-10 py-4 focus:outline-none placeholder-slate-500 text-lg"
             />
@@ -104,6 +156,18 @@ const UrlInput: React.FC<UrlInputProps> = ({ onUrlSubmit, disabled }) => {
             </button>
 
             <button
+              type="button"
+              onClick={handleDownloadVideo}
+              disabled={disabled || !url.trim() || downloadState === 'preparing'}
+              title="Download the video only, without transcribing"
+              className="flex-1 sm:flex-none flex items-center justify-center gap-2 bg-purple-600 hover:bg-purple-500 disabled:bg-slate-700 disabled:text-slate-500 text-white px-6 py-3 rounded-xl font-bold transition-all active:scale-95 shadow-lg shadow-purple-900/20"
+            >
+              <svg xmlns="http://www.w3.org/2000/svg" className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
+              </svg>
+              <span>{downloadState === 'preparing' ? 'Preparing...' : 'Download Video'}</span>
+            </button>
+            <button
               type="submit"
               disabled={disabled || !url}
               className="flex-1 sm:flex-none flex items-center justify-center gap-2 bg-blue-600 hover:bg-blue-500 disabled:bg-slate-700 disabled:text-slate-500 text-white px-8 py-3 rounded-xl font-black transition-all active:scale-95 shadow-lg shadow-blue-900/20"
@@ -116,6 +180,15 @@ const UrlInput: React.FC<UrlInputProps> = ({ onUrlSubmit, disabled }) => {
           </div>
         </div>
         
+        {downloadState === 'preparing' && (
+          <p className="text-center text-sm text-purple-300">Fetching video from the source — this can take a bit. Long or large videos may hit the server's ~60s limit.</p>
+        )}
+        {downloadState === 'done' && (
+          <p className="text-center text-sm text-emerald-400">Download started — check your downloads.</p>
+        )}
+        {downloadState === 'error' && (
+          <p className="text-center text-sm text-red-400">{downloadError}</p>
+        )}
         <div className="flex flex-wrap justify-center gap-x-4 gap-y-2 text-[10px] font-bold text-slate-500 uppercase tracking-[0.2em]">
            <span className="hover:text-slate-400 transition-colors cursor-default">Instagram</span>
            <span className="text-slate-700">•</span>
