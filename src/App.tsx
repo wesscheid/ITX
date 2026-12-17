@@ -196,7 +196,7 @@ const App: React.FC = () => {
       <div className="w-full max-w-4xl space-y-8">
         <Header isDark={isDark} toggleTheme={toggleTheme} onOpenSettings={() => setIsSettingsOpen(true)} />
 
-        <div className="bg-white dark:bg-slate-800 p-6 rounded-2xl shadow-xl border border-slate-100 dark:border-slate-700 transition-colors duration-300">
+        <div className="bg-white dark:bg-slate-800 p-4 sm:p-6 rounded-2xl shadow-xl border border-slate-100 dark:border-slate-700 transition-colors duration-300">
           
           {/* Configuration Section (Only visible when IDLE or ERROR) */}
           {(status === AppStatus.IDLE || status === AppStatus.ERROR) && (
@@ -225,7 +225,7 @@ const App: React.FC = () => {
               <div className="flex space-x-1 rounded-xl bg-slate-100 dark:bg-slate-700 p-1">
                 <button
                   onClick={() => setActiveTab('url')}
-                  className={`w-full rounded-lg py-2.5 text-sm font-medium leading-5 ring-white ring-opacity-60 ring-offset-2 ring-offset-purple-400 focus:outline-none focus:ring-2 ${
+                  className={`w-full min-w-0 px-1 whitespace-nowrap rounded-lg py-2.5 text-xs sm:text-sm font-medium leading-5 ring-white ring-opacity-60 ring-offset-2 ring-offset-purple-400 focus:outline-none focus:ring-2 ${
                     activeTab === 'url'
                       ? 'bg-white dark:bg-slate-600 text-purple-700 dark:text-purple-300 shadow'
                       : 'text-slate-500 dark:text-slate-400 hover:bg-white/[0.12] hover:text-purple-600'
@@ -235,7 +235,7 @@ const App: React.FC = () => {
                 </button>
                 <button
                   onClick={() => setActiveTab('upload')}
-                  className={`w-full rounded-lg py-2.5 text-sm font-medium leading-5 ring-white ring-opacity-60 ring-offset-2 ring-offset-purple-400 focus:outline-none focus:ring-2 ${
+                  className={`w-full min-w-0 px-1 whitespace-nowrap rounded-lg py-2.5 text-xs sm:text-sm font-medium leading-5 ring-white ring-opacity-60 ring-offset-2 ring-offset-purple-400 focus:outline-none focus:ring-2 ${
                     activeTab === 'upload'
                       ? 'bg-white dark:bg-slate-600 text-purple-700 dark:text-purple-300 shadow'
                       : 'text-slate-500 dark:text-slate-400 hover:bg-white/[0.12] hover:text-purple-600'
@@ -245,7 +245,7 @@ const App: React.FC = () => {
                 </button>
                 <button
                   onClick={() => setActiveTab('history')}
-                  className={`w-full rounded-lg py-2.5 text-sm font-medium leading-5 ring-white ring-opacity-60 ring-offset-2 ring-offset-purple-400 focus:outline-none focus:ring-2 ${
+                  className={`w-full min-w-0 px-1 whitespace-nowrap rounded-lg py-2.5 text-xs sm:text-sm font-medium leading-5 ring-white ring-opacity-60 ring-offset-2 ring-offset-purple-400 focus:outline-none focus:ring-2 ${
                     activeTab === 'history'
                       ? 'bg-white dark:bg-slate-600 text-purple-700 dark:text-purple-300 shadow'
                       : 'text-slate-500 dark:text-slate-400 hover:bg-white/[0.12] hover:text-purple-600'

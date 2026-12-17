@@ -113,10 +113,10 @@ const UrlInput: React.FC<UrlInputProps> = ({ onUrlSubmit, disabled }) => {
   };
 
   return (
-    <div className="w-full max-w-4xl mx-auto px-4">
+    <div className="w-full min-w-0 max-w-4xl mx-auto px-0 sm:px-4">
       <form onSubmit={handleSubmit} className="flex flex-col gap-6">
-        <div className="flex flex-col sm:flex-row items-stretch gap-2 bg-slate-800 dark:bg-slate-900 p-2 rounded-2xl border border-slate-700 shadow-2xl">
-          <div className="relative flex-1">
+        <div className="flex flex-col sm:flex-row items-stretch gap-2 min-w-0 bg-slate-800 dark:bg-slate-900 p-2 rounded-2xl border border-slate-700 shadow-2xl">
+          <div className="relative flex-1 min-w-0">
             <input
               type="url"
               id="video-url"
@@ -125,7 +125,7 @@ const UrlInput: React.FC<UrlInputProps> = ({ onUrlSubmit, disabled }) => {
               value={url}
               onChange={(e) => { setUrl(e.target.value); setDownloadState('idle'); setDownloadError(''); }}
               disabled={disabled}
-              className="w-full bg-transparent text-white pl-4 pr-10 py-4 focus:outline-none placeholder-slate-500 text-lg"
+              className="w-full bg-transparent text-white pl-4 pr-10 py-4 focus:outline-none placeholder-slate-500 text-base sm:text-lg min-w-0"
             />
             {url && (
               <button
@@ -142,14 +142,14 @@ const UrlInput: React.FC<UrlInputProps> = ({ onUrlSubmit, disabled }) => {
             )}
           </div>
           
-          <div className="flex gap-2">
+          <div className="grid grid-cols-2 sm:flex gap-2 min-w-0">
             <button
               type="button"
               onClick={handlePaste}
               disabled={disabled}
-              className="flex items-center gap-2 bg-slate-700 hover:bg-slate-600 text-white px-6 py-3 rounded-xl font-bold border border-slate-600 transition-all active:scale-95 disabled:opacity-50 group"
+              className="flex w-full sm:w-auto min-w-0 items-center justify-center gap-1.5 sm:gap-2 bg-slate-700 hover:bg-slate-600 text-white px-2 sm:px-6 py-3 rounded-xl text-sm sm:text-base font-bold whitespace-nowrap border border-slate-600 transition-all active:scale-95 disabled:opacity-50 group"
             >
-              <svg xmlns="http://www.w3.org/2000/svg" className="h-5 w-5 text-slate-400 group-hover:text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+              <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4 sm:h-5 sm:w-5 shrink-0 text-slate-400 group-hover:text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2" />
               </svg>
               <span>Paste</span>
@@ -160,9 +160,9 @@ const UrlInput: React.FC<UrlInputProps> = ({ onUrlSubmit, disabled }) => {
               onClick={handleDownloadVideo}
               disabled={disabled || !url.trim() || downloadState === 'preparing'}
               title="Download the video only, without transcribing"
-              className="flex-1 sm:flex-none flex items-center justify-center gap-2 bg-purple-600 hover:bg-purple-500 disabled:bg-slate-700 disabled:text-slate-500 text-white px-6 py-3 rounded-xl font-bold transition-all active:scale-95 shadow-lg shadow-purple-900/20"
+              className="flex w-full sm:w-auto min-w-0 items-center justify-center gap-1.5 sm:gap-2 bg-purple-600 hover:bg-purple-500 disabled:bg-slate-700 disabled:text-slate-500 text-white px-2 sm:px-6 py-3 rounded-xl text-[13px] sm:text-base font-bold whitespace-nowrap transition-all active:scale-95 shadow-lg shadow-purple-900/20"
             >
-              <svg xmlns="http://www.w3.org/2000/svg" className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+              <svg xmlns="http://www.w3.org/2000/svg" className="hidden sm:block h-5 w-5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
               </svg>
               <span>{downloadState === 'preparing' ? 'Preparing...' : 'Download Video'}</span>
@@ -170,7 +170,7 @@ const UrlInput: React.FC<UrlInputProps> = ({ onUrlSubmit, disabled }) => {
             <button
               type="submit"
               disabled={disabled || !url}
-              className="flex-1 sm:flex-none flex items-center justify-center gap-2 bg-blue-600 hover:bg-blue-500 disabled:bg-slate-700 disabled:text-slate-500 text-white px-8 py-3 rounded-xl font-black transition-all active:scale-95 shadow-lg shadow-blue-900/20"
+              className="col-span-2 sm:col-span-1 flex w-full sm:w-auto min-w-0 items-center justify-center gap-2 bg-blue-600 hover:bg-blue-500 disabled:bg-slate-700 disabled:text-slate-500 text-white px-4 sm:px-8 py-3 rounded-xl text-sm sm:text-base font-black whitespace-nowrap transition-all active:scale-95 shadow-lg shadow-blue-900/20"
             >
               <span>Process</span>
               <svg xmlns="http://www.w3.org/2000/svg" className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
