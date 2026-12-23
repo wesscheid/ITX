@@ -73,7 +73,7 @@ const FileUpload: React.FC<FileUploadProps> = ({ onFileSelect, disabled }) => {
             {isDragging ? 'Drop file here' : 'Click or drag file to upload'}
           </p>
           <p className="text-sm text-slate-400 dark:text-slate-500 mt-1">
-            Supports MP4, MOV, MP3, WAV (Max 50MB)
+            Supports MP4, MOV, MP3, WAV (Max 3MB — larger media via Paste Link)
           </p>
         </div>
       </div>

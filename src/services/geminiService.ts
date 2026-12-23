@@ -1,190 +1,47 @@
-import { GoogleGenAI, Type } from "@google/genai";
 import { ProcessingResult } from "../types";
 import { DownloaderError } from "./videoDownloaderService";
 
-const getApiKey = () => {
-  try {
-    return import.meta.env.VITE_API_KEY || (typeof process !== 'undefined' ? process.env.GEMINI_API_KEY || process.env.API_KEY : "");
-  } catch (e) {
-    return "";
-  }
-};
-
-const apiKey = getApiKey();
-const ai = new GoogleGenAI({ apiKey });
-
+// Upload transcription runs server-side (v0.1.35). The browser previously
+// called Gemini directly with a bundled API key, shipping the key to every
+// visitor; now the file goes to /api/transcribe-upload and the server key
+// never leaves the server.
 export const translateVideo = async (
   base64Data: string,
   mimeType: string,
   targetLanguage: string
 ): Promise<ProcessingResult> => {
-  const modelId = "gemini-2.5-flash";
-
-  try {
-    const prompt = `
-      You are an expert transcriptionist and translator.
-      Analyze the provided media file and follow these instructions strictly:
-      1. **Transcription**: Transcribe the spoken audio accurately in its original language. 
-      2. **Translation**: Translate the transcription into ${targetLanguage}. Ensure the translation is natural and maintains the original tone.
-      3. **Title**: Create a concise, descriptive title (max 5-7 words).
-      
-      **Formatting Requirements (MANDATORY)**:
-      - You MUST format the "originalText" and "translatedText" for maximum readability.
-      - Break the text into paragraphs using double line breaks (\\n\\n).
-      - Each paragraph should contain 1-3 sentences or represent a single logical thought or speaker change.
-      - NEVER return a single block of text.
-      
-      **Structural Example**:
-      "This is the first paragraph.\\n\\nThis is the second paragraph after a logical break.\\n\\nThis is the third paragraph."
-      
-      Output MUST be a valid JSON object with these keys:
-      - "originalText": The formatted transcription.
-      - "translatedText": The formatted translation.
-      - "title": The descriptive title.
-
-      If there is no speech, describe the audio/visual content in the "originalText" field and translate that description.
-    `;
-
-    const result = await ai.models.generateContent({
-      model: modelId,
-      contents: [{
-        role: "user",
-        parts: [
-          {
-            inlineData: {
-              mimeType: mimeType,
-              data: base64Data,
-            },
-          },
-          {
-            text: prompt,
-          },
-        ],
-      }],
-      config: {
-        responseMimeType: "application/json",
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            title: { type: Type.STRING },
-            originalText: { type: Type.STRING },
-            translatedText: { type: Type.STRING },
-          },
-          required: ["title", "originalText", "translatedText"],
-        },
-      },
-    });
-
-    if (!result.text) {
-      throw new Error("No response text generated");
-    }
-
-    const jsonResult = JSON.parse(result.text);
-
-    return {
-      title: jsonResult.title,
-      originalText: jsonResult.originalText,
-      translatedText: jsonResult.translatedText,
-      language: targetLanguage,
-    };
-  } catch (error) {
-    console.error("Gemini API Error:", error);
-    throw error;
+  const response = await fetch('/api/transcribe-upload', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ base64Data, mimeType, targetLanguage }),
+  });
+  const payload = await response.json().catch(() => null);
+  if (!response.ok || !payload?.data) {
+    throw new DownloaderError(
+      payload?.error || `Upload transcription failed (HTTP ${response.status})`,
+      'UPLOAD_TRANSCRIBE_ERROR'
+    );
   }
+  return {
+    title: payload.data.title,
+    originalText: payload.data.originalText,
+    translatedText: payload.data.translatedText,
+    language: targetLanguage,
+  };
 };
 
-// New: Stream-based translation for better memory management
 export const translateVideoStream = async (
   file: File | Blob,
   mimeType: string,
   targetLanguage: string
 ): Promise<ProcessingResult> => {
-  const modelId = "gemini-2.5-flash";
-
-  try {
-    const prompt = `
-      You are an expert transcriptionist and translator.
-      Analyze the provided media file and follow these instructions strictly:
-      1. **Transcription**: Transcribe the spoken audio accurately in its original language. 
-      2. **Translation**: Translate the transcription into ${targetLanguage}. Ensure the translation is natural and maintains the original tone.
-      3. **Title**: Create a concise, descriptive title (max 5-7 words).
-      
-      **Formatting Requirements (MANDATORY)**:
-      - You MUST format the "originalText" and "translatedText" for maximum readability.
-      - Break the text into paragraphs using double line breaks (\\n\\n).
-      - Each paragraph should contain 1-3 sentences or represent a single logical thought or speaker change.
-      - NEVER return a single block of text.
-      
-      **Structural Example**:
-      "This is the first paragraph.\\n\\nThis is the second paragraph after a logical break.\\n\\nThis is the third paragraph."
-      
-      Output MUST be a valid JSON object with these keys:
-      - "originalText": The formatted transcription.
-      - "translatedText": The formatted translation.
-      - "title": The descriptive title.
-
-      If there is no speech, describe the audio/visual content in the "originalText" field and translate that description.
-    `;
-
-    // Convert file to base64 for browser-side inlineData
+  const base64Data = await new Promise<string>((resolve, reject) => {
     const reader = new FileReader();
-    const base64Promise = new Promise<string>((resolve, reject) => {
-      reader.onload = () => {
-        const base64 = (reader.result as string).split(',')[1];
-        resolve(base64);
-      };
-      reader.onerror = reject;
-      reader.readAsDataURL(file);
-    });
-
-    const base64Data = await base64Promise;
-
-    const result = await ai.models.generateContent({
-      model: modelId,
-      contents: [{
-        role: "user",
-        parts: [
-          {
-            inlineData: {
-              mimeType: mimeType,
-              data: base64Data,
-            },
-          },
-          {
-            text: prompt,
-          },
-        ],
-      }],
-      config: {
-        responseMimeType: "application/json",
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            title: { type: Type.STRING },
-            originalText: { type: Type.STRING },
-            translatedText: { type: Type.STRING },
-          },
-          required: ["title", "originalText", "translatedText"],
-        },
-      },
-    });
-
-    if (!result.text) {
-      throw new Error("No response text generated");
-    }
-
-    const jsonResult = JSON.parse(result.text);
-
-    return {
-      title: jsonResult.title,
-      originalText: jsonResult.originalText,
-      translatedText: jsonResult.translatedText,
-      language: targetLanguage,
-    };
-  } catch (error) {
-    console.error("Gemini API Error:", error);
-    throw error;
-  }
+    reader.onload = () => resolve((reader.result as string).split(',')[1] || '');
+    reader.onerror = reject;
+    reader.readAsDataURL(file);
+  });
+  return translateVideo(base64Data, mimeType, targetLanguage);
 };
 
 /**

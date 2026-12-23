@@ -10,6 +10,9 @@ const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose }) => {
   const [instagramCookies, setInstagramCookies] = useState('');
   const [twitterCookies, setTwitterCookies] = useState('');
   const [facebookCookies, setFacebookCookies] = useState('');
+  // Owner token (same one as the History tab) — cookie updates are
+  // owner-only on the server, so Settings sends it with every save.
+  const [ownerToken, setOwnerToken] = useState(() => localStorage.getItem('itx-history-token') || '');
   const [status, setStatus] = useState<{ type: 'idle' | 'loading' | 'success' | 'error'; message?: string }>({ type: 'idle' });
 
   if (!isOpen) return null;
@@ -25,12 +28,17 @@ const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose }) => {
       setStatus({ type: 'error', message: 'Please paste cookies first' });
       return;
     }
+    if (!ownerToken.trim()) {
+      setStatus({ type: 'error', message: 'Enter your owner token first (same token as the History tab)' });
+      return;
+    }
+    localStorage.setItem('itx-history-token', ownerToken.trim());
 
     setStatus({ type: 'loading' });
     try {
       const response = await fetch('/api/cookies', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'x-itx-history-token': ownerToken.trim() },
         body: JSON.stringify({ platform, cookies }),
       });
 
@@ -72,6 +80,21 @@ const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose }) => {
         </div>
 
         <div className="p-6 space-y-6">
+          <div className="space-y-3">
+            <label className="block text-sm font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider">
+              Owner Token
+            </label>
+            <input
+              type="password"
+              value={ownerToken}
+              onChange={(e) => setOwnerToken(e.target.value)}
+              placeholder="Same token as the History tab"
+              autoComplete="current-password"
+              className="w-full p-3 text-sm bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg focus:ring-2 focus:ring-purple-500 focus:border-transparent dark:text-slate-300"
+            />
+            <p className="text-xs text-slate-400 dark:text-slate-500">Required to update cookies. Stored only in this browser.</p>
+          </div>
+
           <div className="space-y-3">
             <label className="block text-sm font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider">
               YouTube Cookies (Netscape/JSON)

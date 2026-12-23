@@ -33,7 +33,9 @@ if (fs.existsSync(envLocalPath)) {
 
 const express = require("express");
 const cors = require("cors");
-const { exec, spawn } = require("child_process");
+const { spawn, execFileSync } = require("child_process");
+const dns = require("dns").promises;
+const net = require("net");
 const { GoogleGenAI, Type } = require("@google/genai");
 const admin = require("firebase-admin");
 const crypto = require("crypto");
@@ -62,8 +64,12 @@ if (process.env.FIREBASE_SERVICE_ACCOUNT) {
 
 const db = admin.apps.length > 0 ? admin.firestore() : null;
 
-// Initialize Gemini
-const apiKey = process.env.GEMINI_API_KEY || process.env.VITE_API_KEY || process.env.API_KEY;
+// Initialize Gemini. Server-only: the key must never reach the browser
+// bundle (no VITE_-prefixed reference anywhere in src/ or vite.config).
+// VITE_API_KEY is still read here, server-side only, so existing Vercel
+// env config keeps working until it is renamed to GEMINI_API_KEY and the
+// VITE_ variable is deleted from the Vercel project.
+const apiKey = process.env.GEMINI_API_KEY || process.env.API_KEY || process.env.VITE_API_KEY;
 if (!apiKey) {
   console.error("❌ CRITICAL: No Gemini API Key found in environment variables!");
 } else {
@@ -256,13 +262,132 @@ async function tryRemoteTranscribe(baseUrl, label, jobId, url, targetLanguage, r
 const metadataCache = new Map();
 const CACHE_TTL = 10 * 60 * 1000; // 10 minutes
 
-app.use(cors());
-app.use(express.json({ limit: "50mb" }));
+// ---------- Security helpers (v0.1.35) ----------
+// Private / reserved / loopback IP check for SSRF defense. Covers IPv4
+// special ranges and the IPv6 loopback/ULA/link-local/documentation ranges,
+// plus IPv4-mapped IPv6.
+function isPrivateIp(ip) {
+  if (!ip) return true;
+  let addr = String(ip).trim().toLowerCase();
+  if (addr.startsWith("::ffff:")) addr = addr.slice(7);
+  if (net.isIPv4(addr)) {
+    const [a, b] = addr.split(".").map(Number);
+    return (
+      a === 0 || a === 10 || a === 127 ||
+      (a === 100 && b >= 64 && b <= 127) || // CGNAT 100.64/10
+      (a === 169 && b === 254) || // link-local / cloud metadata
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 0) || (a === 192 && b === 168) ||
+      (a === 198 && (b === 18 || b === 19)) || // benchmarking
+      (a === 198 && b === 51) || (a === 203 && b === 0) || // TEST-NET
+      a >= 224 // multicast + reserved
+    );
+  }
+  if (net.isIPv6(addr)) {
+    return (
+      addr === "::" || addr === "::1" ||
+      addr.startsWith("fc") || addr.startsWith("fd") || // unique-local fc00::/7 (approx)
+      addr.startsWith("fe8") || addr.startsWith("fe9") ||
+      addr.startsWith("fea") || addr.startsWith("feb") || // link-local fe80::/10
+      addr.startsWith("2001:db8") // documentation
+    );
+  }
+  return true; // unparseable: fail closed
+}
 
-// Top-level Logger for Vercel troubleshooting
+// Synchronous URL validation: http(s) only, no credentials, no leading-dash
+// option injection, no localhost/internal hostnames, no private IP literals.
+function validatePublicHttpUrl(input) {
+  const raw = String(input || "").trim();
+  if (!raw || raw.length > 4096 || /[\s\u0000-\u001f\u007f]/.test(raw)) {
+    return { ok: false, error: "Invalid URL" };
+  }
+  let u;
+  try { u = new URL(raw); } catch { return { ok: false, error: "Invalid URL" }; }
+  if (u.protocol !== "http:" && u.protocol !== "https:") {
+    return { ok: false, error: "Only http(s) URLs are supported" };
+  }
+  if (u.username || u.password) return { ok: false, error: "URLs with credentials are not supported" };
+  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (!host || host === "localhost" || host.endsWith(".localhost") ||
+      host.endsWith(".local") || host.endsWith(".internal") || host.endsWith(".home.arpa")) {
+    return { ok: false, error: "Local/internal URLs are not supported" };
+  }
+  if (net.isIP(host) && isPrivateIp(host)) {
+    return { ok: false, error: "Private/local IP URLs are not supported" };
+  }
+  return { ok: true, url: u.toString() };
+}
+
+// Async layer: reject hostnames that resolve to private addresses.
+// DNS lookup failure is allowed through (yt-dlp will fail on its own);
+// a private answer is a hard reject. Residual: yt-dlp following a public
+// host's redirect to a private target cannot be fully prevented here.
+async function assertPublicUrl(input) {
+  const v = validatePublicHttpUrl(input);
+  if (!v.ok) return v;
+  const host = new URL(v.url).hostname.replace(/^\[|\]$/g, "");
+  if (!net.isIP(host)) {
+    try {
+      const records = await dns.lookup(host, { all: true });
+      if (records.some((r) => isPrivateIp(r.address))) {
+        return { ok: false, error: "URL resolves to a private/local address" };
+      }
+    } catch { /* unresolvable here: let the downloader report it */ }
+  }
+  return v;
+}
+
+// CORS: only Wesley's origins + local dev. No-Origin requests (curl,
+// server-to-server worker routing) pass; browsers from other origins
+// simply get no Access-Control-Allow-Origin.
+const CORS_ORIGINS = new Set([
+  "https://itx.was80.me",
+  "https://was80.me",
+  "http://localhost:3000", "http://localhost:5173", "http://localhost:10000",
+  "http://127.0.0.1:3000", "http://127.0.0.1:5173", "http://127.0.0.1:10000",
+  ...(process.env.ITX_CORS_ORIGINS || "").split(",").map((s) => s.trim()).filter(Boolean),
+]);
+app.use(cors({
+  origin(origin, cb) {
+    if (!origin || CORS_ORIGINS.has(origin)) return cb(null, true);
+    return cb(null, false);
+  },
+}));
+
+// 5 MB JSON ceiling: the largest legitimate body is a base64 upload
+// (3 MiB file ≈ 4 MiB base64) or a cookie export. Vercel functions cap
+// request bodies at ~4.5 MB regardless.
+app.use(express.json({ limit: "5mb" }));
+
+// Simple in-memory rate limit for expensive endpoints (per IP, per bucket).
+// Skipped in worker mode: the worker already requires the shared secret and
+// its caller is the Vercel router's shared egress IP.
+const rateBuckets = new Map();
+function rateLimit(bucket, max, windowMs) {
+  return (req, res, next) => {
+    if (IS_WORKER_MODE) return next();
+    const ip = String(req.get("x-forwarded-for") || req.ip || "unknown").split(",")[0].trim();
+    const key = `${bucket}:${ip}`;
+    const now = Date.now();
+    let entry = rateBuckets.get(key);
+    if (!entry || now - entry.start >= windowMs) {
+      entry = { start: now, count: 0 };
+      rateBuckets.set(key, entry);
+    }
+    entry.count += 1;
+    if (rateBuckets.size > 10000) rateBuckets.clear(); // crude memory bound
+    if (entry.count > max) {
+      return res.status(429).json({ error: "Too many requests — wait a few minutes and try again." });
+    }
+    return next();
+  };
+}
+
+// Top-level Logger for Vercel troubleshooting (never logs bodies/secrets)
 app.use((req, res, next) => {
   if (req.path !== '/api/health') {
-    console.log(`📡 [${req.method}] ${req.path} - Body size: ${JSON.stringify(req.body).length} chars`);
+    console.log(`📡 [${req.method}] ${req.path} - Content-Length: ${req.get("content-length") || 0}`);
   }
   next();
 });
@@ -376,17 +501,26 @@ async function saveCaptionToHistory(id, meta) {
   }
 }
 
-function requireHistoryAuth(req, res, next) {
-  if (!db || !HISTORY_TOKEN) {
-    return res.status(503).json({ error: "History is not configured on this host" });
+// Owner-token auth, shared by History and Settings (cookie updates).
+// Same token Wesley already uses in the History tab (x-itx-history-token).
+function requireOwnerAuth(req, res, next) {
+  if (!HISTORY_TOKEN) {
+    return res.status(503).json({ error: "Owner token is not configured on this host" });
   }
   const supplied = String(req.get("x-itx-history-token") || "");
   const a = Buffer.from(supplied);
   const b = Buffer.from(HISTORY_TOKEN);
   if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-    return res.status(401).json({ error: "Unauthorized history request" });
+    return res.status(401).json({ error: "Unauthorized — enter your owner/history token in Settings" });
   }
   return next();
+}
+
+function requireHistoryAuth(req, res, next) {
+  if (!db || !HISTORY_TOKEN) {
+    return res.status(503).json({ error: "History is not configured on this host" });
+  }
+  return requireOwnerAuth(req, res, next);
 }
 
 function serializeHistoryDoc(doc) {
@@ -498,8 +632,7 @@ let cachedYtDlpVersion = null;
 function getYtDlpVersion() {
   if (cachedYtDlpVersion === null) {
     try {
-      cachedYtDlpVersion = require("child_process")
-        .execSync(`"${YTDLP_PATH}" --version`)
+      cachedYtDlpVersion = execFileSync(YTDLP_PATH, ["--version"], { timeout: 15000 })
         .toString()
         .trim();
     } catch (e) {
@@ -510,60 +643,20 @@ function getYtDlpVersion() {
 }
 
 app.get("/api/health", (req, res) => {
+  // Trimmed on purpose (v0.1.35): status/version only. No paths, bin
+  // listings, env details — and no ?update=true self-update trigger;
+  // yt-dlp updates ship with deploys / worker image rebuilds.
   const exists = fs.existsSync(YTDLP_PATH);
-  let version = "missing";
-  let binFiles = [];
-  let updateLog = null;
-
-  // Optional trigger: /api/health?update=true forces yt-dlp -U self-update
-  if (req.query.update === "true" && exists) {
-    try {
-      console.log("🔄 Triggering live yt-dlp self-update (-U)...");
-      updateLog = require("child_process")
-        .execSync(`"${YTDLP_PATH}" -U`)
-        .toString()
-        .trim();
-      console.log("✅ yt-dlp update output:", updateLog);
-      cachedYtDlpVersion = null; // version may have changed; recompute below
-    } catch (uErr) {
-      updateLog = `Update error: ${uErr.message}`;
-      console.error("❌ yt-dlp update failed:", uErr.message);
-    }
-  }
-
-  try {
-    if (fs.existsSync(binPath)) {
-      binFiles = fs.readdirSync(binPath);
-    }
-  } catch (e) {
-    binFiles = [`Error listing bin: ${e.message}`];
-  }
-
-  if (exists) {
-    version = getYtDlpVersion();
-  }
-  
   res.json({
     status: "ok",
     ts: Date.now(),
-    env: process.env.NODE_ENV,
-    isVercel,
+    version: require("../package.json").version,
     ytDlpAvailable: exists,
-    ytDlpVersion: version,
-    ytDlpPath: YTDLP_PATH,
+    ytDlpVersion: exists ? getYtDlpVersion() : "missing",
     workerMode: IS_WORKER_MODE,
     hostLabel: HOST_LABEL,
     remoteWorkersConfigured: Boolean(ITX_WORKER_URL || RENDER_WORKER_URL),
     historyConfigured: Boolean(db && HISTORY_TOKEN),
-    updateLog,
-    binContents: binFiles,
-    cwd: process.cwd(),
-    dirname: __dirname,
-    apiKeyConfigured: !!(process.env.GEMINI_API_KEY || process.env.VITE_API_KEY || process.env.API_KEY),
-    firebase: {
-      active: !!db,
-      initialized: admin.apps.length > 0
-    }
   });
 });
 
@@ -865,11 +958,24 @@ const captionCache = new Map(); // url -> { at, promise }
 async function resolveShareUrl(url) {
   if (!/facebook\.com\/share\//i.test(url)) return url;
   try {
-    const r = await fetch(url, {
-      redirect: "follow",
-      headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36" },
-    });
-    return r.url || url;
+    // Manual redirect walk so every hop is validated (no bounce to a
+    // private/local target).
+    let current = url;
+    for (let hop = 0; hop < 5; hop++) {
+      const check = await assertPublicUrl(current);
+      if (!check.ok) return url;
+      const r = await fetch(check.url, {
+        redirect: "manual",
+        headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36" },
+      });
+      const location = r.headers.get("location");
+      if (r.status >= 300 && r.status < 400 && location) {
+        current = new URL(location, check.url).toString();
+        continue;
+      }
+      return check.url;
+    }
+    return current;
   } catch { return url; }
 }
 
@@ -879,11 +985,14 @@ function fetchCaptionMeta(rawUrl) {
   const promise = (async () => {
     try {
       if (!fs.existsSync(YTDLP_PATH)) return {};
-      const url = await resolveShareUrl(rawUrl);
+      const check = await assertPublicUrl(rawUrl);
+      if (!check.ok) return {};
+      const url = await resolveShareUrl(check.url);
       const cookiePath = await getCookiesPath(url);
-      const args = [...YTDLP_COMMON_ARGS, "--no-playlist", "--skip-download", "-J", url];
-      if (isYouTubeUrl(url)) args.splice(args.indexOf("-J"), 0, "--extractor-args", youtubeExtractorArgs());
+      const args = [...YTDLP_COMMON_ARGS, "--no-playlist", "--skip-download"];
+      if (isYouTubeUrl(url)) args.push("--extractor-args", youtubeExtractorArgs());
       if (cookiePath) args.unshift("--cookies", cookiePath);
+      args.push("-J", "--", url);
       const stdout = await new Promise((resolve) => {
         const child = spawn(YTDLP_PATH, args);
         let out = "";
@@ -916,21 +1025,39 @@ function fetchCaptionMeta(rawUrl) {
 }
 
 // ---------- RESOLVE METADATA (Preview) ----------
-app.get("/api/resolve", async (req, res) => {
-  try {
-    const { url } = req.query;
+// Spawn with an args array only — never a shell string (v0.1.35: the old
+// exec() template let $(...) in a URL run as shell commands).
+function runYtDlpCapture(args, timeoutMs, maxBytes) {
+  return new Promise((resolve) => {
+    const child = spawn(YTDLP_PATH, args);
+    let out = "", err = "", settled = false;
+    const finish = (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ code, stdout: out, stderr: err });
+    };
+    const timer = setTimeout(() => { try { child.kill(); } catch {} finish(-1); }, timeoutMs);
+    child.stdout.on("data", (d) => {
+      out += d.toString();
+      if (out.length > maxBytes) { try { child.kill(); } catch {} finish(-1); }
+    });
+    child.stderr.on("data", (d) => { if (err.length < 65536) err += d.toString(); });
+    child.on("error", (e) => { err += e.message; finish(-1); });
+    child.on("close", finish);
+  });
+}
 
-    if (!url) {
-      return res.status(400).json({ error: "Missing URL" });
-    }
+app.get("/api/resolve", rateLimit("resolve", 120, 10 * 60 * 1000), async (req, res) => {
+  try {
+    const check = await assertPublicUrl(req.query.url);
+    if (!check.ok) return res.status(400).json({ error: check.error });
+    const cleanUrl = check.url;
 
     if (!fs.existsSync(YTDLP_PATH)) {
       return res.status(503).json({ error: "yt-dlp not installed" });
     }
 
-    const cleanUrl = url.trim();
-
-    // Check cache
     const cached = metadataCache.get(cleanUrl);
     if (cached && Date.now() - cached.timestamp < CACHE_TTL) {
       console.log('Serving from cache for', cleanUrl);
@@ -938,90 +1065,88 @@ app.get("/api/resolve", async (req, res) => {
     }
 
     const cookiePath = await getCookiesPath(cleanUrl);
-    const cookieArg = cookiePath ? `--cookies "${cookiePath}"` : "";
     const captionPromise = fetchCaptionMeta(cleanUrl);
-
-    // Unified flags (v0.1.30): retries on every yt-dlp call, same YouTube
-    // extractor args (incl. PO token) on both the fast path and the -J fallback.
-    const commonArgs = YTDLP_COMMON_ARGS.join(" ");
-    let extractorArgs = "";
-    if (isYouTubeUrl(cleanUrl)) {
-      extractorArgs = `--extractor-args "${youtubeExtractorArgs()}"`;
-    }
+    const baseArgs = [...YTDLP_COMMON_ARGS];
+    if (cookiePath) baseArgs.unshift("--cookies", cookiePath);
+    if (isYouTubeUrl(cleanUrl)) baseArgs.push("--extractor-args", youtubeExtractorArgs());
 
     // 1. Try to get direct URL first (faster for some sites)
-    const cmd = `"${YTDLP_PATH}" ${commonArgs} --user-agent "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1" ${cookieArg} ${extractorArgs} --get-url -f "best[height<=720][vcodec!='none'][acodec!='none']/best" "${cleanUrl.replace(/"/g, '\"')}"`;
+    const fast = await runYtDlpCapture([
+      ...baseArgs,
+      "--user-agent", YTDLP_UA_IOS,
+      "--get-url", "-f", "best[height<=720][vcodec!='none'][acodec!='none']/best",
+      "--", cleanUrl,
+    ], 30000, 10 * 1024 * 1024);
 
-    exec(cmd, { timeout: 30000, maxBuffer: 10 * 1024 * 1024 }, async (err, stdout, stderr) => {
-      if (!err && stdout.trim()) {
-        const captionMeta = await captionPromise;
-        const data = {
-          type: "video",
-          can_preview: true,
-          preview_url: stdout.trim(),
-          download_url: `/api/download?url=${encodeURIComponent(cleanUrl)}`,
-          title: captionMeta.captionTitle || "Video Media",
-          username: captionMeta.captionAuthor || "unknown",
-          caption: captionMeta.caption || "",
-          captionAuthor: captionMeta.captionAuthor || "",
-          captionDate: captionMeta.captionDate || ""
-        };
-        metadataCache.set(cleanUrl, { data, timestamp: Date.now() });
-        return res.json(data);
+    if (fast.code === 0 && fast.stdout.trim()) {
+      const captionMeta = await captionPromise;
+      const data = {
+        type: "video",
+        can_preview: true,
+        preview_url: fast.stdout.trim().split("\n")[0].trim(),
+        download_url: `/api/download?url=${encodeURIComponent(cleanUrl)}`,
+        title: captionMeta.captionTitle || "Video Media",
+        username: captionMeta.captionAuthor || "unknown",
+        caption: captionMeta.caption || "",
+        captionAuthor: captionMeta.captionAuthor || "",
+        captionDate: captionMeta.captionDate || ""
+      };
+      metadataCache.set(cleanUrl, { data, timestamp: Date.now() });
+      return res.json(data);
+    }
+
+    // 2. Fallback to full JSON metadata extraction (-J)
+    const meta = await runYtDlpCapture([
+      ...baseArgs,
+      "--user-agent", YTDLP_UA_CHROME,
+      "-J", "--", cleanUrl,
+    ], 45000, 50 * 1024 * 1024);
+
+    if (meta.code !== 0 || !meta.stdout.trim()) {
+      const errorMsg = meta.stderr || fast.stderr || "yt-dlp metadata extraction failed";
+      console.error("Metadata error:", errorMsg);
+      return res.status(500).json({ error: "Failed to resolve video", details: errorMsg.slice(0, 4000) });
+    }
+
+    try {
+      const data = JSON.parse(meta.stdout);
+      let previewUrl = data.url;
+      if (!previewUrl && data.formats) {
+        const best = data.formats.filter(f => f.vcodec !== 'none' && f.acodec !== 'none').pop();
+        if (best) previewUrl = best.url;
       }
 
-      // 2. Fallback to full JSON metadata extraction (-J)
-      const metaCmd = `"${YTDLP_PATH}" ${commonArgs} --user-agent "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36" ${cookieArg} ${extractorArgs} -J "${cleanUrl.replace(/"/g, '\"')}"`;
-      
-      exec(metaCmd, { maxBuffer: 50 * 1024 * 1024 }, (mErr, mOut) => {
-        if (mErr) {
-          const errorMsg = stderr || mErr.message;
-          console.error("Metadata error:", errorMsg);
-          return res.status(500).json({ error: "Failed to resolve video", details: errorMsg });
-        }
+      const responseData = {
+        type: "video",
+        can_preview: !!previewUrl,
+        preview_url: previewUrl || data.thumbnail || null,
+        download_url: `/api/download?url=${encodeURIComponent(cleanUrl)}`,
+        username: data.uploader || data.channel || "unknown",
+        title: data.title || "Video Media",
+        is_youtube: data.extractor_key === 'Youtube',
+        duration: data.duration,
+        caption: String(data.description || "").trim().slice(0, 20000),
+        captionAuthor: data.uploader || data.channel || "",
+        captionDate: data.timestamp ? new Date(data.timestamp * 1000).toISOString() : ""
+      };
 
-        try {
-          const data = JSON.parse(mOut);
-          let previewUrl = data.url;
-          if (!previewUrl && data.formats) {
-            const best = data.formats.filter(f => f.vcodec !== 'none' && f.acodec !== 'none').pop();
-            if (best) previewUrl = best.url;
-          }
-
-          const responseData = {
-            type: "video",
-            can_preview: !!previewUrl,
-            preview_url: previewUrl || data.thumbnail || null,
-            download_url: `/api/download?url=${encodeURIComponent(cleanUrl)}`,
-            username: data.uploader || data.channel || "unknown",
-            title: data.title || "Video Media",
-            is_youtube: data.extractor_key === 'Youtube',
-            duration: data.duration,
-            caption: String(data.description || "").trim().slice(0, 20000),
-            captionAuthor: data.uploader || data.channel || "",
-            captionDate: data.timestamp ? new Date(data.timestamp * 1000).toISOString() : ""
-          };
-
-          metadataCache.set(cleanUrl, { data: responseData, timestamp: Date.now() });
-          res.json(responseData);
-        } catch (e) {
-          res.status(500).json({ error: "Failed to parse video metadata" });
-        }
-      });
-    });
+      metadataCache.set(cleanUrl, { data: responseData, timestamp: Date.now() });
+      return res.json(responseData);
+    } catch (e) {
+      return res.status(500).json({ error: "Failed to parse video metadata" });
+    }
   } catch (e) {
-    res.status(500).json({ error: e.message });
+    return res.status(500).json({ error: e.message });
   }
 });
 
 // ---------- DOWNLOAD CONTENT ----------
-app.get("/api/download", async (req, res) => {
+app.get("/api/download", rateLimit("download", 60, 10 * 60 * 1000), async (req, res) => {
   try {
-    const { url, title } = req.query;
-
-    if (!url) {
-      return res.status(400).json({ error: "Missing URL" });
-    }
+    const { title } = req.query;
+    const check = await assertPublicUrl(req.query.url);
+    if (!check.ok) return res.status(400).json({ error: check.error });
+    const url = check.url;
 
     if (!fs.existsSync(YTDLP_PATH)) {
       return res.status(503).json({ error: "yt-dlp not available" });
@@ -1074,6 +1199,7 @@ app.get("/api/download", async (req, res) => {
       "mp4",
       "-o",
       downloadTemplate,
+      "--",
       url
     ];
     if (ytExtractorArgs) args.splice(args.indexOf("-o"), 0, "--extractor-args", ytExtractorArgs);
@@ -1114,10 +1240,12 @@ app.get("/api/download", async (req, res) => {
 });
 
 // ---------- TRANSCRIBE & TRANSLATE (Streaming Progress) ----------
-app.post("/api/transcribe", async (req, res) => {
+app.post("/api/transcribe", rateLimit("transcribe", 60, 10 * 60 * 1000), async (req, res) => {
   try {
-    const { url, targetLanguage } = req.body;
-    if (!url) return res.status(400).json({ error: "Missing URL" });
+    const check = await assertPublicUrl(req.body && req.body.url);
+    if (!check.ok) return res.status(400).json({ error: check.error });
+    const url = check.url;
+    const targetLanguage = String((req.body && req.body.targetLanguage) || "English").replace(/[\r\n]+/g, " ").slice(0, 50);
     // One ID per job, so a failover is traceable end-to-end in logs on the
     // router and on the worker. Only used for routing/logging, never for
     // dedupe — a job is never retried after Gemini has started.
@@ -1230,6 +1358,7 @@ app.post("/api/transcribe", async (req, res) => {
       "--no-playlist",
       ...YTDLP_COMMON_ARGS,
       "-o", tempAudioTemplate,
+      "--",
       url
     ];
     if (ytExtractorArgs) ytDlpArgs.splice(ytDlpArgs.indexOf("-o"), 0, "--extractor-args", ytExtractorArgs);
@@ -1315,13 +1444,77 @@ app.post("/api/transcribe", async (req, res) => {
   }
 });
 
-// ---------- COOKIE UPDATE ENDPOINT ----------
-app.post("/api/cookies", async (req, res) => {
+
+// ---------- UPLOAD TRANSCRIPTION (server-side, v0.1.35) ----------
+// Previously the browser called Gemini directly with a bundled API key —
+// i.e. the key shipped to every visitor. Uploads now go through the
+// server key like the URL path. Honest size cap: Vercel functions reject
+// request bodies over ~4.5 MB and base64 inflates by 4/3, so 3 MiB of
+// file is the real ceiling here (the old "50MB" claim never worked past
+// Gemini's inline limit anyway). Larger media: use the Paste Link tab.
+const MAX_UPLOAD_BYTES = 3 * 1024 * 1024;
+const UPLOAD_MIME_TYPES = new Set([
+  "video/mp4", "video/mpeg", "video/quicktime", "video/webm", "video/x-msvideo",
+  "video/x-flv", "video/x-ms-wmv", "video/3gpp",
+  "audio/mpeg", "audio/mp3", "audio/wav", "audio/x-wav", "audio/aac",
+  "audio/ogg", "audio/flac", "audio/mp4", "audio/x-m4a", "audio/aiff", "audio/x-aiff",
+]);
+
+app.post("/api/transcribe-upload", rateLimit("upload", 60, 10 * 60 * 1000), async (req, res) => {
   try {
-    const { platform, cookies } = req.body;
+    const { base64Data, mimeType } = req.body || {};
+    const targetLanguage = String((req.body && req.body.targetLanguage) || "English").replace(/[\r\n]+/g, " ").slice(0, 50);
+    if (typeof base64Data !== "string" || !base64Data) {
+      return res.status(400).json({ error: "Missing file data" });
+    }
+    if (!UPLOAD_MIME_TYPES.has(String(mimeType || "").toLowerCase())) {
+      return res.status(400).json({ error: "Unsupported file type. Please upload a video or audio file (MP4, MOV, WebM, MP3, WAV, M4A…)." });
+    }
+    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(base64Data)) {
+      return res.status(400).json({ error: "File data was not valid base64" });
+    }
+    const approxBytes = Math.floor(base64Data.length * 3 / 4);
+    if (approxBytes > MAX_UPLOAD_BYTES) {
+      return res.status(413).json({ error: "File is over the 3MB upload limit. Trim/compress it, or use the Paste Link tab for larger media." });
+    }
+    if (!apiKey) return res.status(503).json({ error: "Gemini API key is not configured on the server" });
+
+    const prompt = `
+      You are an expert transcriptionist and translator.
+      Analyze the provided media file and follow these instructions strictly:
+      1. Transcription: Transcribe the spoken audio accurately in its original language.
+      2. Translation: Translate the transcription into ${targetLanguage}. Ensure the translation is natural and maintains the original tone.
+      3. Title: Create a concise, descriptive title (max 5-7 words).
+      Format "originalText" and "translatedText" as readable paragraphs separated by double line breaks; never a single block of text.
+      If there is no speech, describe the audio/visual content in "originalText" and translate that description.
+      Output MUST be a valid JSON object with keys: originalText, translatedText, title.
+    `;
+    const data = await transcribeWithGeminiParts(
+      [{ inlineData: { data: base64Data, mimeType: String(mimeType).toLowerCase() } }],
+      prompt
+    );
+    return res.json({ data });
+  } catch (e) {
+    console.error("Upload transcription failed:", e.message);
+    return res.status(500).json({ error: e.message || "Upload transcription failed" });
+  }
+});
+
+// ---------- COOKIE UPDATE ENDPOINT ----------
+// Owner-only: previously anyone could overwrite the stored platform
+// cookies. Requires the same token as the History tab.
+app.post("/api/cookies", requireOwnerAuth, rateLimit("cookies", 30, 10 * 60 * 1000), async (req, res) => {
+  try {
+    const { platform, cookies } = req.body || {};
 
     if (!platform || !cookies) {
       return res.status(400).json({ error: "Missing platform or cookies" });
+    }
+    if (!["youtube", "instagram", "twitter", "facebook"].includes(platform)) {
+      return res.status(400).json({ error: "Unsupported platform" });
+    }
+    if (typeof cookies !== "string" || cookies.length > 2 * 1024 * 1024) {
+      return res.status(400).json({ error: "Cookies payload missing or too large" });
     }
 
     // 1. Save to Firestore (Primary Persistent Store)
@@ -1338,8 +1531,7 @@ app.post("/api/cookies", async (req, res) => {
     if (platform === "youtube") filePath = path.join(__dirname, "../cookies_youtube.txt");
     else if (platform === "instagram") filePath = path.join(__dirname, "../cookies_instagram.txt");
     else if (platform === "twitter") filePath = path.join(__dirname, "../cookies_twitter.txt");
-    else if (platform === "facebook") filePath = path.join(__dirname, "../cookies_facebook.txt");
-    else return res.status(400).json({ error: "Unsupported platform" });
+    else filePath = path.join(__dirname, "../cookies_facebook.txt");
 
     try {
       fs.writeFileSync(filePath, cookies.trim() + "\n");
@@ -1373,6 +1565,9 @@ app.post("/api/cookies", async (req, res) => {
 // ---------- Start server ----------
 // Global Error Handler
 app.use((err, req, res, next) => {
+  if (err && err.type === "entity.too.large") {
+    return res.status(413).json({ error: "Request too large. Uploads are capped at 3MB — trim/compress the file or use the Paste Link tab." });
+  }
   console.error("💥 Uncaught Backend Error:", err);
   if (!res.headersSent) {
     res.status(500).json({ 
@@ -1405,3 +1600,6 @@ if (require.main === module) {
 }
 
 module.exports = app;
+module.exports.validatePublicHttpUrl = validatePublicHttpUrl;
+module.exports.isPrivateIp = isPrivateIp;
+module.exports.MAX_UPLOAD_BYTES = MAX_UPLOAD_BYTES;

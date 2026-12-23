@@ -8,8 +8,8 @@ import LogConsole from './components/LogConsole';
 import SettingsModal from './components/SettingsModal';
 import HistoryPanel from './components/HistoryPanel';
 import { SUPPORTED_LANGUAGES, AppStatus, ProcessingResult, ProcessingProgress } from './types';
-import { fileToBase64, validateFile, processFileInChunks, chunksToBlob } from './utils/fileHelpers';
-import { translateVideo, translateVideoStream, transcribeUrl } from './services/geminiService';
+import { validateFile, processFileInChunks, chunksToBlob } from './utils/fileHelpers';
+import { translateVideoStream, transcribeUrl } from './services/geminiService';
 import { fetchVideoFromUrl, DownloaderError } from './services/videoDownloaderService';
 
 const App: React.FC = () => {

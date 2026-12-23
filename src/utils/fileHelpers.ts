@@ -59,8 +59,9 @@ export const validateFile = (file: File): { isValid: boolean; error?: string } =
     return { isValid: false, error: 'No file provided' };
   }
 
-  if (file.size > 50 * 1024 * 1024) {
-    return { isValid: false, error: 'File size exceeds 50MB limit' };
+  // Server-side upload cap (Vercel request-body ceiling + base64 inflation).
+  if (file.size > 3 * 1024 * 1024) {
+    return { isValid: false, error: 'File is over the 3MB upload limit. Trim/compress it, or use the Paste Link tab for larger media.' };
   }
 
   if (!file.type.startsWith('video/') && !file.type.startsWith('audio/')) {

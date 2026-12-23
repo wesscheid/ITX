@@ -26,10 +26,14 @@ dist-ssr
 # Cookies
 cookie_*.txt
 cookies_*.txt
+
+# Env files (never commit keys)
 .env
+.env.*
+!.env.example
+!worker/.env.worker.example
 
 .vercel
-.env*.local
 
 # Binaries
 server/bin/yt-dlp
