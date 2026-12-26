@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { isValidVideoUrl } from '../services/videoDownloaderService';
+import PostCaptionCard from './PostCaptionCard';
 
 interface UrlInputProps {
   onUrlSubmit: (url: string) => void;
@@ -10,6 +11,9 @@ const UrlInput: React.FC<UrlInputProps> = ({ onUrlSubmit, disabled }) => {
   const [url, setUrl] = useState('');
   const [downloadState, setDownloadState] = useState<'idle' | 'preparing' | 'done' | 'error'>('idle');
   const [downloadError, setDownloadError] = useState('');
+  const [captionState, setCaptionState] = useState<'idle' | 'loading' | 'done' | 'error'>('idle');
+  const [captionError, setCaptionError] = useState('');
+  const [captionResult, setCaptionResult] = useState<{ title?: string; caption: string; captionAuthor?: string; captionDate?: string; sourceUrl?: string } | null>(null);
 
   const checkClipboard = useCallback(async () => {
     try {
@@ -97,6 +101,36 @@ const UrlInput: React.FC<UrlInputProps> = ({ onUrlSubmit, disabled }) => {
       setDownloadError(err instanceof Error ? err.message : 'Download failed');
     }
   };
+  // Caption only, no transcription: for image-only posts (or any post
+  // where just the caption is wanted). Uses /api/resolve?captionOnly=1,
+  // which skips video formats entirely. On failure the pasted URL is
+  // left exactly as-is.
+  const handleGetCaption = async () => {
+    const target = url.trim();
+    if (!target || captionState === 'loading') return;
+    setCaptionState('loading');
+    setCaptionError('');
+    setCaptionResult(null);
+    try {
+      const response = await fetch(`/api/resolve?captionOnly=1&url=${encodeURIComponent(target)}`);
+      const data = await response.json().catch(() => null);
+      if (!response.ok || !data?.caption) {
+        throw new Error(data?.error || 'No caption found for this post.');
+      }
+      setCaptionResult({
+        title: data.title,
+        caption: data.caption,
+        captionAuthor: data.captionAuthor,
+        captionDate: data.captionDate,
+        sourceUrl: data.sourceUrl || target,
+      });
+      setCaptionState('done');
+    } catch (err) {
+      setCaptionState('error');
+      setCaptionError(err instanceof Error ? err.message : 'Could not get the caption for this post.');
+    }
+  };
+
   const handlePaste = async () => {
     try {
       const text = await navigator.clipboard.readText();
@@ -110,6 +144,9 @@ const UrlInput: React.FC<UrlInputProps> = ({ onUrlSubmit, disabled }) => {
 
   const handleClear = () => {
     setUrl('');
+    setCaptionState('idle');
+    setCaptionError('');
+    setCaptionResult(null);
   };
 
   return (
@@ -123,7 +160,7 @@ const UrlInput: React.FC<UrlInputProps> = ({ onUrlSubmit, disabled }) => {
               required
               placeholder="Insert video link here..."
               value={url}
-              onChange={(e) => { setUrl(e.target.value); setDownloadState('idle'); setDownloadError(''); }}
+              onChange={(e) => { setUrl(e.target.value); setDownloadState('idle'); setDownloadError(''); setCaptionState('idle'); setCaptionError(''); setCaptionResult(null); }}
               disabled={disabled}
               className="w-full bg-transparent text-white pl-4 pr-10 py-4 focus:outline-none placeholder-slate-500 text-base sm:text-lg min-w-0"
             />
@@ -188,6 +225,37 @@ const UrlInput: React.FC<UrlInputProps> = ({ onUrlSubmit, disabled }) => {
         )}
         {downloadState === 'error' && (
           <p className="text-center text-sm text-red-400">{downloadError}</p>
+        )}
+        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 sm:gap-3 -mt-2">
+          <button
+            type="button"
+            onClick={handleGetCaption}
+            disabled={disabled || !url.trim() || captionState === 'loading'}
+            title="Grab just the post caption — no transcription. Works for image-only posts."
+            className="flex w-full sm:w-auto min-w-0 items-center justify-center gap-2 bg-pink-600 hover:bg-pink-500 disabled:bg-slate-700 disabled:text-slate-500 text-white px-4 sm:px-6 py-3 rounded-xl text-sm sm:text-base font-bold whitespace-nowrap transition-all active:scale-95 shadow-lg shadow-pink-900/20"
+          >
+            <svg xmlns="http://www.w3.org/2000/svg" className="h-5 w-5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M7 8h10M7 12h6m-6 4h4M5 3h14a2 2 0 012 2v14a2 2 0 01-2 2H5a2 2 0 01-2-2V5a2 2 0 012-2z" />
+            </svg>
+            <span>{captionState === 'loading' ? 'Getting caption...' : 'Get Caption'}</span>
+          </button>
+          <p className="text-center sm:text-left text-xs sm:text-sm text-slate-500 dark:text-slate-400">
+            Caption only, no transcription — works for image-only posts too.
+          </p>
+        </div>
+        {captionState === 'error' && (
+          <p className="text-center text-sm text-red-400">{captionError}</p>
+        )}
+        {captionState === 'done' && captionResult && (
+          <div className="text-left bg-white dark:bg-slate-800 rounded-2xl border border-pink-100 dark:border-slate-700 shadow-xl overflow-hidden">
+            <PostCaptionCard
+              title={captionResult.title}
+              caption={captionResult.caption}
+              captionAuthor={captionResult.captionAuthor}
+              captionDate={captionResult.captionDate}
+              sourceUrl={captionResult.sourceUrl}
+            />
+          </div>
         )}
         <div className="flex flex-wrap justify-center gap-x-4 gap-y-2 text-[10px] font-bold text-slate-500 uppercase tracking-[0.2em]">
            <span className="hover:text-slate-400 transition-colors cursor-default">Instagram</span>

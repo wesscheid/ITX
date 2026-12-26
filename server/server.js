@@ -955,6 +955,29 @@ async function getCookiesPath(targetUrl) {
 // bonus, transcription must not fail because metadata did.
 const captionCache = new Map(); // url -> { at, promise }
 
+// Extract caption fields from yt-dlp -J metadata. Image-only / carousel
+// posts may carry the description on a playlist entry rather than the
+// top-level object, so fall back to the first entry that has one.
+function captionMetaFromYtDlpData(data) {
+  if (!data || typeof data !== "object") return {};
+  const entries = Array.isArray(data.entries) ? data.entries.filter(Boolean) : [];
+  const withCaption = entries.find((e) => String(e.description || "").trim());
+  const src = String(data.description || "").trim() ? data : (withCaption || data);
+  let captionDate = "";
+  const ts = src.timestamp || data.timestamp;
+  const uploadDate = src.upload_date || data.upload_date || "";
+  if (ts) captionDate = new Date(ts * 1000).toISOString();
+  else if (/^\d{8}$/.test(uploadDate)) {
+    captionDate = `${uploadDate.slice(0, 4)}-${uploadDate.slice(4, 6)}-${uploadDate.slice(6, 8)}`;
+  }
+  return {
+    caption: String(src.description || "").trim().slice(0, 20000),
+    captionAuthor: src.uploader || src.channel || data.uploader || data.channel || "",
+    captionDate,
+    captionTitle: data.title || src.title || "",
+  };
+}
+
 async function resolveShareUrl(url) {
   if (!/facebook\.com\/share\//i.test(url)) return url;
   try {
@@ -979,17 +1002,138 @@ async function resolveShareUrl(url) {
   } catch { return url; }
 }
 
+
+// ---------- Caption fallback: page HTML / OpenGraph ----------
+// yt-dlp has no extractor for some image-only posts at all (e.g. Facebook
+// photo.php returns "Unsupported URL"), so metadata extraction alone can
+// never return their caption. Fall back to fetching the post page itself
+// (redirect-validated, size-capped, stored platform cookies when present)
+// and parsing og:/twitter: meta tags plus embedded message JSON.
+function decodeHtmlEntities(str) {
+  return String(str || "")
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, h) => String.fromCodePoint(parseInt(h, 16)))
+    .replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(parseInt(d, 10)))
+    .replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'")
+    .replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&nbsp;/g, " ")
+    .replace(/&amp;/g, "&");
+}
+
+function parseCaptionFromHtml(html) {
+  if (!html || typeof html !== "string") return {};
+  const meta = {};
+  for (const tag of html.match(/<meta\b[^>]*>/gi) || []) {
+    const key = (tag.match(/(?:property|name)\s*=\s*"([^"]+)"/i) || [])[1];
+    const content = (tag.match(/content\s*=\s*"([^"]*)"/i) || [])[1];
+    if (key && content !== undefined && !(key.toLowerCase() in meta)) {
+      meta[key.toLowerCase()] = decodeHtmlEntities(content).trim();
+    }
+  }
+  const loginWall = /log into facebook|log in to facebook|see posts, photos and more|log in to instagram/i;
+  let caption = meta["og:description"] || meta["twitter:description"] || meta["description"] || "";
+  if (loginWall.test(caption)) caption = "";
+
+  // Embedded Comet/Relay JSON carries the full post text as message.text;
+  // prefer it when it is longer than the (often truncated) og:description.
+  let jsonCaption = "";
+  for (const m of html.matchAll(/"message":\{"text":"((?:\\.|[^"\\])*)"/g)) {
+    try {
+      const text = JSON.parse(`"${m[1]}"`).trim();
+      if (text.length > jsonCaption.length && !loginWall.test(text)) jsonCaption = text;
+    } catch { /* skip malformed */ }
+  }
+  if (jsonCaption.length > caption.length) caption = jsonCaption;
+
+  let captionAuthor = meta["article:author"] || meta["author"] || "";
+  if (!captionAuthor) {
+    const actor = html.match(/"actors":\[\{[^\]]*?"name":"((?:\\.|[^"\\])*)"/);
+    if (actor) { try { captionAuthor = JSON.parse(`"${actor[1]}"`); } catch { /* ignore */ } }
+  }
+  let captionDate = meta["article:published_time"] || "";
+  if (!captionDate) {
+    const ct = html.match(/"creation_time":(\d{10})/);
+    if (ct) captionDate = new Date(parseInt(ct[1], 10) * 1000).toISOString();
+  }
+  const title = meta["og:title"] || meta["twitter:title"] || "";
+  if (!caption) return {};
+  return {
+    caption: caption.slice(0, 20000),
+    captionAuthor: loginWall.test(captionAuthor) ? "" : captionAuthor,
+    captionDate,
+    captionTitle: loginWall.test(title) ? "" : title,
+  };
+}
+
+// Build a Cookie header from a Netscape cookie file, only cookies whose
+// domain matches the target host. Values are never logged.
+function cookieHeaderForHost(cookiePath, host) {
+  try {
+    if (!cookiePath || !fs.existsSync(cookiePath)) return "";
+    const pairs = [];
+    for (const line of fs.readFileSync(cookiePath, "utf8").split(/\r?\n/)) {
+      if (!line || (line.startsWith("#") && !line.startsWith("#HttpOnly_"))) continue;
+      const parts = line.replace(/^#HttpOnly_/, "").split("\t");
+      if (parts.length < 7) continue;
+      const domain = parts[0].replace(/^\./, "").toLowerCase();
+      if (host === domain || host.endsWith(`.${domain}`)) pairs.push(`${parts[5]}=${parts[6]}`);
+      if (pairs.length >= 60) break;
+    }
+    return pairs.join("; ").slice(0, 8192);
+  } catch { return ""; }
+}
+
+async function fetchCaptionMetaFromHtml(startUrl, cookiePath) {
+  const isFacebook = /(^|\.)facebook\.com$/i.test(new URL(startUrl).hostname);
+  const userAgents = isFacebook
+    ? ["facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)", YTDLP_UA_CHROME]
+    : [YTDLP_UA_CHROME, "Twitterbot/1.0"];
+  for (const ua of userAgents) {
+    try {
+      let current = startUrl;
+      for (let hop = 0; hop < 5; hop++) {
+        const check = await assertPublicUrl(current);
+        if (!check.ok) return {};
+        const host = new URL(check.url).hostname.toLowerCase();
+        const headers = { "User-Agent": ua, "Accept-Language": "en-US,en;q=0.9" };
+        const cookie = cookieHeaderForHost(cookiePath, host);
+        if (cookie) headers.Cookie = cookie;
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 20000);
+        let r;
+        try {
+          r = await fetch(check.url, { redirect: "manual", headers, signal: ctrl.signal });
+        } finally { clearTimeout(timer); }
+        const location = r.headers.get("location");
+        if (r.status >= 300 && r.status < 400 && location) {
+          current = new URL(location, check.url).toString();
+          continue;
+        }
+        if (!r.ok) break;
+        const html = (await r.text()).slice(0, 3 * 1024 * 1024);
+        const meta = parseCaptionFromHtml(html);
+        if (meta.caption) return meta;
+        break;
+      }
+    } catch (e) {
+      console.log("Caption HTML fallback unavailable:", e.message);
+    }
+  }
+  return {};
+}
+
 function fetchCaptionMeta(rawUrl) {
   const cached = captionCache.get(rawUrl);
   if (cached && Date.now() - cached.at < CACHE_TTL) return cached.promise;
   const promise = (async () => {
     try {
-      if (!fs.existsSync(YTDLP_PATH)) return {};
       const check = await assertPublicUrl(rawUrl);
       if (!check.ok) return {};
       const url = await resolveShareUrl(check.url);
       const cookiePath = await getCookiesPath(url);
-      const args = [...YTDLP_COMMON_ARGS, "--no-playlist", "--skip-download"];
+      if (!fs.existsSync(YTDLP_PATH)) return await fetchCaptionMetaFromHtml(url, cookiePath);
+      // --ignore-no-formats-error: image-only posts have no video formats;
+      // without it yt-dlp errors out ("No video formats found") before
+      // returning the description metadata we actually want.
+      const args = [...YTDLP_COMMON_ARGS, "--no-playlist", "--skip-download", "--ignore-no-formats-error"];
       if (isYouTubeUrl(url)) args.push("--extractor-args", youtubeExtractorArgs());
       if (cookiePath) args.unshift("--cookies", cookiePath);
       args.push("-J", "--", url);
@@ -1001,20 +1145,12 @@ function fetchCaptionMeta(rawUrl) {
         child.on("error", () => { clearTimeout(timer); resolve(""); });
         child.on("close", () => { clearTimeout(timer); resolve(out); });
       });
-      if (!stdout.trim()) return {};
-      const data = JSON.parse(stdout);
-      let captionDate = "";
-      if (data.timestamp) captionDate = new Date(data.timestamp * 1000).toISOString();
-      else if (/^\d{8}$/.test(data.upload_date || "")) {
-        const d = data.upload_date;
-        captionDate = `${d.slice(0, 4)}-${d.slice(4, 6)}-${d.slice(6, 8)}`;
-      }
-      return {
-        caption: String(data.description || "").trim().slice(0, 20000),
-        captionAuthor: data.uploader || data.channel || "",
-        captionDate,
-        captionTitle: data.title || "",
-      };
+      const meta = stdout.trim() ? captionMetaFromYtDlpData(JSON.parse(stdout)) : {};
+      if (meta.caption) return meta;
+      // Image-only posts yt-dlp cannot extract (e.g. Facebook photo.php):
+      // fall back to the page's own meta/embedded caption.
+      const htmlMeta = await fetchCaptionMetaFromHtml(url, cookiePath);
+      return htmlMeta.caption ? htmlMeta : meta;
     } catch (e) {
       console.log("Caption metadata unavailable:", e.message);
       return {};
@@ -1053,6 +1189,37 @@ app.get("/api/resolve", rateLimit("resolve", 120, 10 * 60 * 1000), async (req, r
     const check = await assertPublicUrl(req.query.url);
     if (!check.ok) return res.status(400).json({ error: check.error });
     const cleanUrl = check.url;
+
+    // Caption-only mode (Get Caption button): no video required, so skip
+    // the direct-URL/format paths entirely and return just the post
+    // caption. Works for image-only posts. Saves to History through the
+    // same saveHistory() the transcription flow uses.
+    if (req.query.captionOnly === "1" || req.query.captionOnly === "true") {
+      const captionMeta = await fetchCaptionMeta(cleanUrl);
+      if (!captionMeta.caption) {
+        return res.status(404).json({
+          error: "No caption found for this post. It may have no caption, be private, or the platform may be blocking metadata access.",
+        });
+      }
+      const title = captionMeta.captionTitle || "Post caption";
+      const historySaved = await saveHistory({
+        sourceUrl: cleanUrl,
+        title,
+        route: "caption-only",
+        caption: captionMeta.caption,
+        captionAuthor: captionMeta.captionAuthor || "",
+        captionDate: captionMeta.captionDate || "",
+      });
+      return res.json({
+        type: "caption",
+        title,
+        caption: captionMeta.caption,
+        captionAuthor: captionMeta.captionAuthor || "",
+        captionDate: captionMeta.captionDate || "",
+        sourceUrl: cleanUrl,
+        historySaved,
+      });
+    }
 
     if (!fs.existsSync(YTDLP_PATH)) {
       return res.status(503).json({ error: "yt-dlp not installed" });
@@ -1099,10 +1266,27 @@ app.get("/api/resolve", rateLimit("resolve", 120, 10 * 60 * 1000), async (req, r
     const meta = await runYtDlpCapture([
       ...baseArgs,
       "--user-agent", YTDLP_UA_CHROME,
+      "--ignore-no-formats-error",
       "-J", "--", cleanUrl,
     ], 45000, 50 * 1024 * 1024);
 
     if (meta.code !== 0 || !meta.stdout.trim()) {
+      // No video formats (e.g. image-only post) is not a dead end if the
+      // caption metadata came back — return that instead of a 500.
+      const captionMeta = await captionPromise;
+      if (captionMeta.caption) {
+        return res.json({
+          type: "caption",
+          can_preview: false,
+          preview_url: null,
+          title: captionMeta.captionTitle || "Post caption",
+          username: captionMeta.captionAuthor || "unknown",
+          caption: captionMeta.caption,
+          captionAuthor: captionMeta.captionAuthor || "",
+          captionDate: captionMeta.captionDate || "",
+          sourceUrl: cleanUrl,
+        });
+      }
       const errorMsg = meta.stderr || fast.stderr || "yt-dlp metadata extraction failed";
       console.error("Metadata error:", errorMsg);
       return res.status(500).json({ error: "Failed to resolve video", details: errorMsg.slice(0, 4000) });
@@ -1125,9 +1309,11 @@ app.get("/api/resolve", rateLimit("resolve", 120, 10 * 60 * 1000), async (req, r
         title: data.title || "Video Media",
         is_youtube: data.extractor_key === 'Youtube',
         duration: data.duration,
-        caption: String(data.description || "").trim().slice(0, 20000),
-        captionAuthor: data.uploader || data.channel || "",
-        captionDate: data.timestamp ? new Date(data.timestamp * 1000).toISOString() : ""
+        ...(() => { const m = captionMetaFromYtDlpData(data); return {
+          caption: m.caption || "",
+          captionAuthor: m.captionAuthor || "",
+          captionDate: m.captionDate || "",
+        }; })()
       };
 
       metadataCache.set(cleanUrl, { data: responseData, timestamp: Date.now() });
@@ -1603,3 +1789,5 @@ module.exports = app;
 module.exports.validatePublicHttpUrl = validatePublicHttpUrl;
 module.exports.isPrivateIp = isPrivateIp;
 module.exports.MAX_UPLOAD_BYTES = MAX_UPLOAD_BYTES;
+module.exports.captionMetaFromYtDlpData = captionMetaFromYtDlpData;
+module.exports.parseCaptionFromHtml = parseCaptionFromHtml;

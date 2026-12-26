@@ -13,7 +13,7 @@ const os = require("os");
 const path = require("path");
 
 const app = require("./server.js");
-const { validatePublicHttpUrl, isPrivateIp } = app;
+const { validatePublicHttpUrl, isPrivateIp, captionMetaFromYtDlpData, parseCaptionFromHtml } = app;
 
 let server;
 let base;
@@ -137,4 +137,61 @@ test("upload endpoint validates type and size before Gemini", async () => {
 test("history still requires auth", async () => {
   const r = await fetch(`${base}/api/history`);
   assert.ok([401, 503].includes(r.status)); // 503 when Firestore unconfigured (tests)
+});
+
+
+// Caption-only (v0.1.36): image-only posts have no video formats; the
+// caption must still be extracted from yt-dlp metadata, including when
+// the description lives on a carousel/playlist entry.
+test("captionMetaFromYtDlpData handles image-only and entry metadata", () => {
+  const plain = captionMetaFromYtDlpData({
+    title: "Photo post", description: "  hello caption  ",
+    uploader: "Mental health with Omoye", timestamp: 1766649960, formats: [],
+  });
+  assert.strictEqual(plain.caption, "hello caption");
+  assert.strictEqual(plain.captionAuthor, "Mental health with Omoye");
+  assert.ok(plain.captionDate.startsWith("2025-") || plain.captionDate.startsWith("2026-"));
+
+  const carousel = captionMetaFromYtDlpData({
+    title: "Carousel", description: "", uploader: "Author A",
+    entries: [{ description: "" }, { description: "entry caption", upload_date: "20261225" }],
+  });
+  assert.strictEqual(carousel.caption, "entry caption");
+  assert.strictEqual(carousel.captionAuthor, "Author A");
+  assert.strictEqual(carousel.captionDate, "2026-12-25");
+
+  assert.deepStrictEqual(captionMetaFromYtDlpData(null), {});
+  assert.strictEqual(captionMetaFromYtDlpData({ title: "x" }).caption, "");
+});
+
+test("captionOnly resolve still validates the URL", async () => {
+  const dash = await fetch(`${base}/api/resolve?captionOnly=1&url=${encodeURIComponent("--exec=touch /tmp/pwn")}`);
+  assert.strictEqual(dash.status, 400);
+  const priv = await fetch(`${base}/api/resolve?captionOnly=1&url=${encodeURIComponent("http://127.0.0.1/admin")}`);
+  assert.strictEqual(priv.status, 400);
+});
+
+
+test("parseCaptionFromHtml extracts og caption and rejects login walls", () => {
+  const og = parseCaptionFromHtml(
+    '<meta property="og:title" content="Mental health with Omoye">' +
+    '<meta property="og:description" content="10 WAYS TO TELL &amp; more">' +
+    '<meta property="article:published_time" content="2026-12-25T08:26:00.000Z">'
+  );
+  assert.strictEqual(og.caption, "10 WAYS TO TELL & more");
+  assert.strictEqual(og.captionTitle, "Mental health with Omoye");
+  assert.strictEqual(og.captionDate, "2026-12-25T08:26:00.000Z");
+
+  const embedded = parseCaptionFromHtml(
+    '<meta property="og:description" content="short">' +
+    '<script>{"message":{"text":"the full long caption\\nwith lines"},"actors":[{"name":"Author B"}],"creation_time":1766649960}</script>'
+  );
+  assert.strictEqual(embedded.caption, "the full long caption\nwith lines");
+  assert.strictEqual(embedded.captionAuthor, "Author B");
+  assert.ok(embedded.captionDate);
+
+  assert.deepStrictEqual(parseCaptionFromHtml(
+    '<meta property="og:description" content="Log into Facebook to start sharing">'
+  ), {});
+  assert.deepStrictEqual(parseCaptionFromHtml("<html></html>"), {});
 });
