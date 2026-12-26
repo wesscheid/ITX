@@ -1071,6 +1071,7 @@ function parseCaptionFromHtml(html, opts = {}) {
     const t = html.match(/<title[^>]*>([^<]*)<\/title>/i);
     if (t) title = decodeHtmlEntities(t[1]).replace(/\s*[|\-]\s*Facebook\s*$/i, "").trim();
   }
+  if (/^(facebook|instagram|tiktok|youtube|x|twitter)$/i.test(title)) title = "";
   // Facebook photo posts: og:title / page title is the author/page name.
   if (opts.titleIsAuthor && !captionAuthor && title && !loginWall.test(title) && title.length <= 120) captionAuthor = title;
   if (!caption) return {};
