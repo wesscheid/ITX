@@ -1018,7 +1018,7 @@ function decodeHtmlEntities(str) {
     .replace(/&amp;/g, "&");
 }
 
-function parseCaptionFromHtml(html) {
+function parseCaptionFromHtml(html, opts = {}) {
   if (!html || typeof html !== "string") return {};
   const meta = {};
   for (const tag of html.match(/<meta\b[^>]*>/gi) || []) {
@@ -1043,6 +1043,19 @@ function parseCaptionFromHtml(html) {
   }
   if (jsonCaption.length > caption.length) caption = jsonCaption;
 
+  // og:description is often truncated with "...". The full text usually
+  // sits in embedded JSON under some "text" key; find the longest value
+  // that starts the same way as the truncated caption.
+  if (caption && /(\.\.\.|\u2026)$/.test(caption.trim())) {
+    const prefix = caption.trim().replace(/(\.\.\.|\u2026)$/, "").slice(0, 60);
+    for (const m of html.matchAll(/"text":"((?:\\.|[^"\\])*)"/g)) {
+      try {
+        const text = JSON.parse(`"${m[1]}"`).trim();
+        if (text.length > caption.length && text.startsWith(prefix.slice(0, 40))) caption = text;
+      } catch { /* skip malformed */ }
+    }
+  }
+
   let captionAuthor = meta["article:author"] || meta["author"] || "";
   if (!captionAuthor) {
     const actor = html.match(/"actors":\[\{[^\]]*?"name":"((?:\\.|[^"\\])*)"/);
@@ -1053,7 +1066,13 @@ function parseCaptionFromHtml(html) {
     const ct = html.match(/"creation_time":(\d{10})/);
     if (ct) captionDate = new Date(parseInt(ct[1], 10) * 1000).toISOString();
   }
-  const title = meta["og:title"] || meta["twitter:title"] || "";
+  let title = meta["og:title"] || meta["twitter:title"] || "";
+  if (!title) {
+    const t = html.match(/<title[^>]*>([^<]*)<\/title>/i);
+    if (t) title = decodeHtmlEntities(t[1]).replace(/\s*[|\-]\s*Facebook\s*$/i, "").trim();
+  }
+  // Facebook photo posts: og:title / page title is the author/page name.
+  if (opts.titleIsAuthor && !captionAuthor && title && !loginWall.test(title) && title.length <= 120) captionAuthor = title;
   if (!caption) return {};
   return {
     caption: caption.slice(0, 20000),
@@ -1084,40 +1103,59 @@ function cookieHeaderForHost(cookiePath, host) {
 async function fetchCaptionMetaFromHtml(startUrl, cookiePath) {
   const isFacebook = /(^|\.)facebook\.com$/i.test(new URL(startUrl).hostname);
   const userAgents = isFacebook
-    ? ["facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)", YTDLP_UA_CHROME]
+    ? ["facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)", YTDLP_UA_CHROME, "Twitterbot/1.0"]
     : [YTDLP_UA_CHROME, "Twitterbot/1.0"];
-  for (const ua of userAgents) {
-    try {
-      let current = startUrl;
-      for (let hop = 0; hop < 5; hop++) {
-        const check = await assertPublicUrl(current);
-        if (!check.ok) return {};
-        const host = new URL(check.url).hostname.toLowerCase();
-        const headers = { "User-Agent": ua, "Accept-Language": "en-US,en;q=0.9" };
-        const cookie = cookieHeaderForHost(cookiePath, host);
-        if (cookie) headers.Cookie = cookie;
-        const ctrl = new AbortController();
-        const timer = setTimeout(() => ctrl.abort(), 20000);
-        let r;
-        try {
-          r = await fetch(check.url, { redirect: "manual", headers, signal: ctrl.signal });
-        } finally { clearTimeout(timer); }
-        const location = r.headers.get("location");
-        if (r.status >= 300 && r.status < 400 && location) {
-          current = new URL(location, check.url).toString();
-          continue;
-        }
-        if (!r.ok) break;
-        const html = (await r.text()).slice(0, 3 * 1024 * 1024);
-        const meta = parseCaptionFromHtml(html);
-        if (meta.caption) return meta;
-        break;
-      }
-    } catch (e) {
-      console.log("Caption HTML fallback unavailable:", e.message);
+  const startUrls = [startUrl];
+  if (isFacebook) {
+    // mbasic/m render the full post text in plain HTML more often than www.
+    for (const host of ["mbasic.facebook.com", "m.facebook.com"]) {
+      try { const u = new URL(startUrl); u.hostname = host; startUrls.push(u.toString()); } catch { /* ignore */ }
     }
   }
-  return {};
+  let best = {};
+  for (const candidate of startUrls) {
+    for (const ua of userAgents) {
+      // A full (untruncated) caption with author+date needs no more tries.
+      if (best.caption && !/(\.\.\.|\u2026)$/.test(best.caption.trim()) && best.captionAuthor && best.captionDate) return best;
+      try {
+        let current = candidate;
+        for (let hop = 0; hop < 5; hop++) {
+          const check = await assertPublicUrl(current);
+          if (!check.ok) break;
+          const host = new URL(check.url).hostname.toLowerCase();
+          const headers = { "User-Agent": ua, "Accept-Language": "en-US,en;q=0.9", Accept: "text/html" };
+          const cookie = cookieHeaderForHost(cookiePath, host);
+          if (cookie) headers.Cookie = cookie;
+          const ctrl = new AbortController();
+          const timer = setTimeout(() => ctrl.abort(), 20000);
+          let r;
+          try {
+            r = await fetch(check.url, { redirect: "manual", headers, signal: ctrl.signal });
+          } finally { clearTimeout(timer); }
+          const location = r.headers.get("location");
+          if (r.status >= 300 && r.status < 400 && location) {
+            current = new URL(location, check.url).toString();
+            continue;
+          }
+          if (!r.ok) break;
+          const html = (await r.text()).slice(0, 3 * 1024 * 1024);
+          const meta = parseCaptionFromHtml(html, { titleIsAuthor: isFacebook });
+          if (meta.caption) {
+            best = {
+              caption: meta.caption.length > (best.caption || "").length ? meta.caption : best.caption,
+              captionAuthor: best.captionAuthor || meta.captionAuthor || "",
+              captionDate: best.captionDate || meta.captionDate || "",
+              captionTitle: best.captionTitle || meta.captionTitle || "",
+            };
+          }
+          break;
+        }
+      } catch (e) {
+        console.log("Caption HTML fallback unavailable:", e.message);
+      }
+    }
+  }
+  return best;
 }
 
 function fetchCaptionMeta(rawUrl) {
