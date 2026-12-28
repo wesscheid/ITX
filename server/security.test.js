@@ -13,7 +13,7 @@ const os = require("os");
 const path = require("path");
 
 const app = require("./server.js");
-const { validatePublicHttpUrl, isPrivateIp, captionMetaFromYtDlpData, parseCaptionFromHtml } = app;
+const { validatePublicHttpUrl, isPrivateIp, captionMetaFromYtDlpData, parseCaptionFromHtml, isErrorHistoryEntry } = app;
 
 let server;
 let base;
@@ -194,4 +194,19 @@ test("parseCaptionFromHtml extracts og caption and rejects login walls", () => {
     '<meta property="og:description" content="Log into Facebook to start sharing">'
   ), {});
   assert.deepStrictEqual(parseCaptionFromHtml("<html></html>"), {});
+});
+
+test("isErrorHistoryEntry filters errors, keeps successes and captions", () => {
+  // Error saves (pre-v0.1.40 shape) are filtered / never saved.
+  assert.strictEqual(isErrorHistoryEntry({ status: "error", error: "boom" }), true);
+  assert.strictEqual(isErrorHistoryEntry({ error: "Failed to fetch media bytes" }), true);
+  assert.strictEqual(isErrorHistoryEntry({ status: "error", transcript: "  " }), true);
+  // Successes and caption-only entries keep saving/showing.
+  assert.strictEqual(isErrorHistoryEntry({ status: "complete", originalText: "hello" }), false);
+  assert.strictEqual(isErrorHistoryEntry({ route: "caption-only", caption: "post text" }), false);
+  assert.strictEqual(isErrorHistoryEntry({ translatedText: "hola" }), false);
+  // Content-bearing doc with a stray error string is not an error entry.
+  assert.strictEqual(isErrorHistoryEntry({ status: "error", error: "x", caption: "kept" }), false);
+  assert.strictEqual(isErrorHistoryEntry({}), false);
+  assert.strictEqual(isErrorHistoryEntry(null), false);
 });

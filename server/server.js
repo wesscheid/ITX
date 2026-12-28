@@ -452,8 +452,20 @@ function platformFromUrl(url) {
   } catch { return "Link"; }
 }
 
+// Error entries don't belong in history (Wesley, Dec 28 2026): failures
+// still show in the verbose log, but only successes/captions persist.
+// Content-bearing docs are never treated as errors, even if an error
+// string rode along.
+function isErrorHistoryEntry(entry) {
+  if (!entry) return false;
+  const hasContent = [entry.transcript, entry.originalText, entry.translatedText, entry.caption]
+    .some((v) => typeof v === "string" && v.trim().length > 0);
+  if (hasContent) return false;
+  return entry.status === "error" || Boolean(entry.error);
+}
+
 async function saveHistory(entry) {
-  if (!db) return false;
+  if (!db || isErrorHistoryEntry(entry)) return false;
   try {
     const id = entry.id || `itx_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
     await db.collection("transcriptions").doc(id).set({
@@ -537,7 +549,9 @@ app.get("/api/history", requireHistoryAuth, async (req, res) => {
     const limit = Math.min(Math.max(parseInt(req.query.limit || "100", 10) || 100, 1), 200);
     const q = String(req.query.q || "").trim().toLowerCase();
     const snap = await db.collection("transcriptions").orderBy("createdAt", "desc").limit(200).get();
-    let items = snap.docs.map(serializeHistoryDoc);
+    // Filter out error entries saved before v0.1.40 (docs stay in
+    // Firestore, just never shown; new errors aren't saved at all).
+    let items = snap.docs.map(serializeHistoryDoc).filter((i) => !isErrorHistoryEntry(i));
     if (q) {
       items = items.filter((i) => [i.title, i.sourceUrl, i.platform, i.transcript, i.originalText, i.caption, i.captionAuthor]
         .join(" ").toLowerCase().includes(q));
@@ -1510,7 +1524,7 @@ app.post("/api/transcribe", rateLimit("transcribe", 60, 10 * 60 * 1000), async (
       } catch (directErr) {
         if (!isGeminiYouTubeRejection(directErr)) {
           console.error("❌ Gemini direct YouTube failed (not a fallback case):", directErr.message);
-          await saveHistory({ id: jobId, sourceUrl: url, route: 'gemini-direct', targetLanguage, status: 'error', error: directErr.message });
+          // Errors are not saved to history (log only).
           res.write(JSON.stringify({ type: 'error', data: { message: directErr.message || "Gemini direct YouTube failed" } }) + '\n');
           return res.end();
         }
@@ -1623,7 +1637,7 @@ app.post("/api/transcribe", rateLimit("transcribe", 60, 10 * 60 * 1000), async (
             const routed = await tryRemoteTranscribe(RENDER_WORKER_URL, 'Render', jobId, url, targetLanguage, res, fetchCaptionMeta(url));
             if (routed.handled) return;
           }
-          await saveHistory({ id: jobId, sourceUrl: url, route: 'yt-dlp', targetLanguage, status: 'error', error: 'Failed to fetch media bytes' });
+          // Errors are not saved to history (log only).
           res.write(JSON.stringify({ type: 'error', data: { error: "Failed to fetch media bytes", details: stderrData } }) + '\n');
           return res.end();
         }
@@ -1653,7 +1667,7 @@ app.post("/api/transcribe", rateLimit("transcribe", 60, 10 * 60 * 1000), async (
         res.end();
       } catch (geminiErr) {
         console.error("❌ Gemini Processing Error:", geminiErr);
-        await saveHistory({ id: jobId, sourceUrl: url, route: 'yt-dlp', targetLanguage, status: 'error', error: geminiErr.message });
+        // Errors are not saved to history (log only).
         cleanupAudio();
         if (geminiErr.rawText) {
           res.write(JSON.stringify({ type: 'error', data: { message: "AI returned invalid JSON formatting", details: geminiErr.rawText } }) + '\n');
@@ -1830,3 +1844,4 @@ module.exports.isPrivateIp = isPrivateIp;
 module.exports.MAX_UPLOAD_BYTES = MAX_UPLOAD_BYTES;
 module.exports.captionMetaFromYtDlpData = captionMetaFromYtDlpData;
 module.exports.parseCaptionFromHtml = parseCaptionFromHtml;
+module.exports.isErrorHistoryEntry = isErrorHistoryEntry;

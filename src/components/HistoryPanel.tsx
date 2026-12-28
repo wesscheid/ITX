@@ -50,8 +50,15 @@ const HistoryPanel: React.FC = () => {
       const data = await r.json();
       if (!r.ok) throw new Error(data.error || `History request failed (${r.status})`);
       localStorage.setItem(TOKEN_KEY, token);
-      setItems(data.items || []);
-      setMessage((data.items || []).length ? '' : 'No saved transcriptions yet.');
+      // Client-side guard mirroring the API filter: error entries
+      // (no transcript/caption content) never show in History.
+      const visible = (data.items || []).filter((i: HistoryItem) => {
+        const hasContent = [i.transcript, i.originalText, i.translatedText, i.caption]
+          .some((v) => typeof v === 'string' && v.trim().length > 0);
+        return hasContent || (i.status !== 'error' && !i.error);
+      });
+      setItems(visible);
+      setMessage(visible.length ? '' : 'No saved transcriptions yet.');
     } catch (e: any) {
       setMessage(e.message || 'Could not load history.');
     } finally { setLoading(false); }

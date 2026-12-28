@@ -50,8 +50,13 @@ function safeName(s) {
   const snap = await admin.firestore().collection("transcriptions")
     .orderBy("createdAt", "desc").limit(1000).get();
   let written = 0;
+  let skipped = 0;
   for (const doc of snap.docs) {
     const d = doc.data();
+    // Skip error entries (pre-v0.1.40 saves); content-bearing docs kept.
+    const hasContent = [d.transcript, d.originalText, d.translatedText, d.caption]
+      .some((v) => typeof v === "string" && v.trim().length > 0);
+    if (!hasContent && (d.status === "error" || d.error)) { skipped += 1; continue; }
     const created = d.createdAt && d.createdAt.toDate ? d.createdAt.toDate() : new Date();
     const month = created.toISOString().slice(0, 7);
     const dir = path.join(outRoot, month);
@@ -79,5 +84,5 @@ function safeName(s) {
     fs.writeFileSync(path.join(dir, `${base}.md`), md);
     written += 1;
   }
-  console.log(`Exported ${written} history item(s) to ${outRoot}`);
+  console.log(`Exported ${written} history item(s) to ${outRoot} (skipped ${skipped} error entr${skipped === 1 ? "y" : "ies"})`);
 })().catch((e) => { console.error(e.message); process.exit(1); });
