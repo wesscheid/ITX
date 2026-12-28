@@ -96,17 +96,11 @@ const ResultCard: React.FC<ResultCardProps> = ({ result, onReset }) => {
           )}
         </div>
         <div className="flex flex-wrap gap-2 justify-center">
-          <button
-            onClick={onReset}
-            className="text-sm px-3 py-1.5 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-md transition-colors"
-          >
-            New Upload
-          </button>
-          
+
           {canShare && (
             <button
               onClick={handleShare}
-              className="text-sm px-3 py-1.5 bg-yellow-500 hover:bg-yellow-600 text-white rounded-md transition-colors flex items-center gap-2 shadow-sm"
+              className="text-sm px-3 min-h-11 border border-slate-300 dark:border-slate-600 text-slate-700 dark:text-slate-200 hover:border-orange-400 hover:text-orange-600 dark:hover:text-orange-400 rounded-lg transition-colors flex items-center gap-2"
               title="Share to Google Keep, Notes, etc."
             >
               <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -118,10 +112,10 @@ const ResultCard: React.FC<ResultCardProps> = ({ result, onReset }) => {
 
           <button
             onClick={handleCopyToNotes}
-            className={`text-sm px-3 py-1.5 rounded-md transition-colors flex items-center gap-2 border ${
-              copied 
-                ? 'bg-green-100 border-green-200 text-green-700 dark:bg-green-900/30 dark:border-green-800 dark:text-green-300' 
-                : 'bg-white dark:bg-slate-700 border-slate-200 dark:border-slate-600 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-600'
+            className={`text-sm px-3 min-h-11 rounded-lg transition-colors flex items-center gap-2 border font-semibold ${
+              copied
+                ? 'bg-green-100 border-green-200 text-green-700 dark:bg-green-900/30 dark:border-green-800 dark:text-green-300'
+                : 'bg-orange-600 border-orange-600 text-white hover:bg-orange-500'
             }`}
           >
             {copied ? (
@@ -143,7 +137,7 @@ const ResultCard: React.FC<ResultCardProps> = ({ result, onReset }) => {
 
           <button
             onClick={handleDownload}
-            className="text-sm px-3 py-1.5 bg-slate-600 hover:bg-slate-700 text-white rounded-md transition-colors flex items-center gap-2 shadow-sm"
+            className="text-sm px-3 min-h-11 border border-slate-300 dark:border-slate-600 text-slate-700 dark:text-slate-200 hover:border-orange-400 hover:text-orange-600 dark:hover:text-orange-400 rounded-lg transition-colors flex items-center gap-2"
           >
             <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
@@ -155,11 +149,11 @@ const ResultCard: React.FC<ResultCardProps> = ({ result, onReset }) => {
             <button
               onClick={handleDownloadVideo}
               disabled={isDownloading}
-              className={`text-sm px-3 py-1.5 rounded-md transition-colors flex items-center gap-2 shadow-sm ${
-                isDownloading 
-                  ? 'bg-purple-400 cursor-not-allowed' 
-                  : 'bg-purple-600 hover:bg-purple-700'
-              } text-white`}
+              className={`text-sm px-3 min-h-11 rounded-lg transition-colors flex items-center gap-2 border border-slate-300 dark:border-slate-600 ${
+                isDownloading
+                  ? 'opacity-50 cursor-not-allowed text-slate-500 dark:text-slate-400'
+                  : 'text-slate-700 dark:text-slate-200 hover:border-orange-400 hover:text-orange-600 dark:hover:text-orange-400'
+              }`}
             >
               <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 10l4.553-2.276A1 1 0 0121 8.618v6.764a1 1 0 01-1.447.894L15 14M5 18h8a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z" />
@@ -187,11 +181,11 @@ const ResultCard: React.FC<ResultCardProps> = ({ result, onReset }) => {
         {!isSameText && (
           <div className="p-6">
             <div className="flex items-center justify-between mb-3">
-              <h3 className="text-sm font-bold text-purple-500 dark:text-purple-400 uppercase tracking-wider">
+              <h3 className="text-sm font-bold text-orange-500 dark:text-orange-400 uppercase tracking-wider">
                  Translation ({result.language})
               </h3>
             </div>
-            <div className="bg-purple-50 dark:bg-slate-900 rounded-lg p-4 h-64 overflow-y-auto custom-scrollbar border border-purple-100 dark:border-slate-800 text-slate-800 dark:text-slate-200 whitespace-pre-wrap leading-relaxed">
+            <div className="bg-orange-50 dark:bg-slate-900 rounded-lg p-4 h-64 overflow-y-auto custom-scrollbar border border-orange-100 dark:border-slate-800 text-slate-800 dark:text-slate-200 whitespace-pre-wrap leading-relaxed">
               {result.translatedText}
             </div>
           </div>
@@ -214,7 +208,7 @@ const ResultCard: React.FC<ResultCardProps> = ({ result, onReset }) => {
       <div className="bg-slate-50 dark:bg-slate-800/50 border-t border-slate-100 dark:border-slate-700 p-4 flex justify-center">
         <button
           onClick={onReset}
-          className="w-full sm:w-auto px-6 py-2.5 bg-white dark:bg-slate-700 border border-slate-300 dark:border-slate-600 text-slate-700 dark:text-slate-200 font-medium rounded-lg hover:bg-slate-50 dark:hover:bg-slate-600 hover:text-purple-600 dark:hover:text-purple-400 transition-all shadow-sm flex items-center justify-center gap-2"
+          className="w-full sm:w-auto px-6 min-h-11 bg-white dark:bg-slate-700 border border-slate-300 dark:border-slate-600 text-slate-700 dark:text-slate-200 font-medium rounded-lg hover:bg-slate-50 dark:hover:bg-slate-600 hover:text-orange-600 dark:hover:text-orange-400 transition-all shadow-sm flex items-center justify-center gap-2"
         >
           <svg xmlns="http://www.w3.org/2000/svg" className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
             <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />

@@ -79,7 +79,7 @@ const HistoryPanel: React.FC = () => {
         <input type="password" value={token} onChange={(e) => setToken(e.target.value)}
           placeholder="History token" autoComplete="current-password"
           className="flex-1 rounded-lg border border-slate-300 dark:border-slate-600 bg-slate-50 dark:bg-slate-700 px-3 py-2 dark:text-white" />
-        <button onClick={() => void load()} className="px-4 py-2 rounded-lg bg-purple-600 text-white hover:bg-purple-700">
+        <button onClick={() => void load()} className="px-4 py-2 rounded-lg bg-orange-600 text-white hover:bg-orange-700">
           {loading ? 'Loading…' : 'Load history'}
         </button>
       </div>
@@ -98,7 +98,7 @@ const HistoryPanel: React.FC = () => {
                   item.createdAt ? new Date(item.createdAt).toLocaleString() : '']
                   .filter(Boolean).join(' · ')}
               </span>
-              {item.sourceUrl && <span className="block text-xs text-purple-600 truncate">{item.sourceUrl}</span>}
+              {item.sourceUrl && <span className="block text-xs text-orange-600 truncate">{item.sourceUrl}</span>}
             </button>
           </div>
         ))}
@@ -112,10 +112,10 @@ const HistoryPanel: React.FC = () => {
           </pre>
           {selected.caption && (
             <div>
-              <h4 className="text-sm font-bold text-pink-500 dark:text-pink-400 uppercase tracking-wider mb-2">
+              <h4 className="text-sm font-bold text-orange-500 dark:text-orange-400 uppercase tracking-wider mb-2">
                 Post Caption{selected.captionAuthor ? ` — ${selected.captionAuthor}` : ''}
               </h4>
-              <pre className="whitespace-pre-wrap max-h-80 overflow-y-auto rounded bg-pink-50/50 dark:bg-slate-900 p-3 text-sm text-slate-700 dark:text-slate-300">
+              <pre className="whitespace-pre-wrap max-h-80 overflow-y-auto rounded bg-orange-50/50 dark:bg-slate-900 p-3 text-sm text-slate-700 dark:text-slate-300">
                 {selected.caption}
               </pre>
             </div>
@@ -126,7 +126,7 @@ const HistoryPanel: React.FC = () => {
             <button className="px-3 py-1.5 rounded bg-slate-600 text-white"
               onClick={() => downloadTextFile(textFor(selected), `${fileBase(selected)}.txt`)}>Download .txt</button>
             {selected.caption && (
-              <button className="px-3 py-1.5 rounded bg-pink-600 text-white"
+              <button className="px-3 py-1.5 rounded bg-orange-600 text-white"
                 onClick={() => downloadTextFile(
                   [`# ${selected.title || 'Post caption'}`,
                    selected.captionAuthor ? `Author: ${selected.captionAuthor}` : '',

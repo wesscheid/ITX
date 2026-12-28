@@ -24,11 +24,19 @@ export interface LanguageOption {
   name: string;
 }
 
+export interface LogEntry {
+  /** Epoch ms when the line arrived (stamped on receipt, not at render). */
+  t: number;
+  text: string;
+}
+
 export interface ProcessingProgress {
   stage: 'downloading' | 'processing' | 'transcribing' | 'complete';
   percentage: number;
   message: string;
-  logs?: string[];
+  logs?: LogEntry[];
+  /** Epoch ms when the current job started; drives elapsed readouts. */
+  startedAt?: number;
 }
 
 export interface FileValidationResult {

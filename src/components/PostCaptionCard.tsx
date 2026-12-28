@@ -36,21 +36,21 @@ const PostCaptionCard: React.FC<PostCaptionCardProps> = ({ title, caption, capti
   return (
     <div className="p-6">
       <div className="flex items-center justify-between mb-3">
-        <h3 className="text-sm font-bold text-pink-500 dark:text-pink-400 uppercase tracking-wider">
+        <h3 className="text-sm font-bold text-orange-500 dark:text-orange-400 uppercase tracking-wider">
           Post Caption
         </h3>
         <div className="flex gap-2">
           <button
             type="button"
             onClick={handleCopyCaption}
-            className="text-xs px-2.5 py-1 rounded-md border border-slate-200 dark:border-slate-600 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700 transition-colors"
+            className="text-xs px-3 min-h-11 rounded-md border border-slate-200 dark:border-slate-600 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700 transition-colors"
           >
             {captionCopied ? 'Copied!' : 'Copy caption'}
           </button>
           <button
             type="button"
             onClick={() => downloadTextFile(captionNote(), `${(title || 'post').replace(/[^a-z0-9]/gi, '_').toLowerCase()}-caption.md`)}
-            className="text-xs px-2.5 py-1 rounded-md bg-pink-600 hover:bg-pink-700 text-white transition-colors"
+            className="text-xs px-3 min-h-11 rounded-md bg-orange-600 hover:bg-orange-700 text-white transition-colors"
           >
             Download note
           </button>
@@ -62,7 +62,7 @@ const PostCaptionCard: React.FC<PostCaptionCardProps> = ({ title, caption, capti
             .filter(Boolean).join(' · ')}
         </p>
       )}
-      <div className="bg-pink-50/50 dark:bg-slate-900 rounded-lg p-4 max-h-80 overflow-y-auto custom-scrollbar border border-pink-100 dark:border-slate-800 text-slate-700 dark:text-slate-300 whitespace-pre-wrap leading-relaxed">
+      <div className="bg-orange-50/50 dark:bg-slate-900 rounded-lg p-4 max-h-80 overflow-y-auto custom-scrollbar border border-orange-100 dark:border-slate-800 text-slate-700 dark:text-slate-300 whitespace-pre-wrap leading-relaxed">
         {caption}
       </div>
     </div>

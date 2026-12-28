@@ -12,13 +12,34 @@ import { validateFile, processFileInChunks, chunksToBlob } from './utils/fileHel
 import { translateVideoStream, transcribeUrl } from './services/geminiService';
 import { fetchVideoFromUrl, DownloaderError } from './services/videoDownloaderService';
 
+const stored = (key: string): string | null => {
+  try { return localStorage.getItem(key); } catch { return null; }
+};
+const store = (key: string, value: string) => {
+  try { localStorage.setItem(key, value); } catch { /* private mode etc. */ }
+};
+
 const App: React.FC = () => {
   const [status, setStatus] = useState<AppStatus>(AppStatus.IDLE);
-  const [selectedLanguage, setSelectedLanguage] = useState<string>('English');
-  const [activeTab, setActiveTab] = useState<'upload' | 'url' | 'history'>('url');
+  const [selectedLanguage, setSelectedLanguage] = useState<string>(() => {
+    const saved = stored('itx-language');
+    return saved && SUPPORTED_LANGUAGES.some((lang) => lang.name === saved) ? saved : 'English';
+  });
+  const [activeTab, setActiveTab] = useState<'upload' | 'url' | 'history'>(() => {
+    const saved = stored('itx-tab');
+    return saved === 'upload' || saved === 'history' ? saved : 'url';
+  });
+  // Kept in App so the pasted link survives UrlInput unmounting during
+  // processing — an error must never wipe the user's URL.
+  const [lastUrl, setLastUrl] = useState<string>('');
   const [result, setResult] = useState<ProcessingResult | null>(null);
   const [errorMsg, setErrorMsg] = useState<DownloaderError | null>(null);
-  const [isDark, setIsDark] = useState<boolean>(false);
+  const [isDark, setIsDark] = useState<boolean>(() => {
+    const saved = stored('itx-theme');
+    if (saved === 'dark') return true;
+    if (saved === 'light') return false;
+    return !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+  });
   const [isSettingsOpen, setIsSettingsOpen] = useState<boolean>(false);
   const [progress, setProgress] = useState<ProcessingProgress>({
     stage: 'downloading',
@@ -26,21 +47,18 @@ const App: React.FC = () => {
     message: 'Preparing...'
   });
 
-  // Initialize theme based on system preference
-  useEffect(() => {
-    if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
-      setIsDark(true);
-    }
-  }, []);
-
-  // Update HTML class when theme changes
+  // Update HTML class when theme changes, and remember the choice
   useEffect(() => {
     if (isDark) {
       document.documentElement.classList.add('dark');
     } else {
       document.documentElement.classList.remove('dark');
     }
+    store('itx-theme', isDark ? 'dark' : 'light');
   }, [isDark]);
+
+  useEffect(() => { store('itx-language', selectedLanguage); }, [selectedLanguage]);
+  useEffect(() => { store('itx-tab', activeTab); }, [activeTab]);
 
   const toggleTheme = () => setIsDark(!isDark);
 
@@ -53,22 +71,42 @@ const App: React.FC = () => {
       return;
     }
 
-    setProgress({ stage: 'processing', percentage: 0, message: 'Processing video...' });
+    const startedAt = Date.now();
+    const sizeMb = (file.size / (1024 * 1024)).toFixed(2);
+    setProgress({
+      stage: 'processing',
+      percentage: 0,
+      message: 'Reading file...',
+      startedAt,
+      logs: [{ t: startedAt, text: `[Upload] ${file.name} (${sizeMb} MB, ${file.type || 'unknown type'}) → ${selectedLanguage}` }],
+    });
     setStatus(AppStatus.PROCESSING);
-    
+
+    const pushLog = (text: string) =>
+      setProgress(prev => ({ ...prev, logs: [...(prev.logs || []), { t: Date.now(), text }] }));
+
     try {
-      // Use optimized processing with progress tracking
+      // Use optimized processing with progress tracking; log milestones
+      // so the upload path is as verbose as the URL path.
+      let lastMilestone = -1;
       const chunks = await processFileInChunks(file, 5 * 1024 * 1024, (progress) => {
+        const milestone = Math.floor(progress / 25) * 25;
         setProgress(prev => ({
           ...prev,
           percentage: progress,
-          message: `Processing: ${progress}%`
+          message: `Reading file: ${progress}%`,
+          logs: milestone > lastMilestone
+            ? [...(prev.logs || []), { t: Date.now(), text: `[Upload] Read ${milestone}% of file` }]
+            : prev.logs,
         }));
+        if (milestone > lastMilestone) lastMilestone = milestone;
       });
+      pushLog('[Upload] File read complete — sending to Gemini for transcription...');
 
       const sourceFooter = `\n\n________________\nSource: Uploaded file (${file.name})\nTranscribed on: ${new Date().toLocaleString()}`;
       const blob = chunksToBlob(chunks, file.type);
       const data = await translateVideoStream(blob, file.type, selectedLanguage);
+      pushLog('[Gemini] Transcription received — building result...');
       
       const titlePrefix = `${data.title}\n____________\n\n`;
       setResult({
@@ -77,10 +115,20 @@ const App: React.FC = () => {
         translatedText: titlePrefix + data.translatedText + sourceFooter,
         videoBlob: blob
       });
-      setProgress({ stage: 'complete', percentage: 100, message: 'Processing complete' });
+      setProgress(prev => ({
+        ...prev,
+        stage: 'complete',
+        percentage: 100,
+        message: 'Processing complete',
+        logs: [...(prev.logs || []), { t: Date.now(), text: '[Upload] Done.' }],
+      }));
       setStatus(AppStatus.SUCCESS);
     } catch (error) {
       console.error(error);
+      setProgress(prev => ({
+        ...prev,
+        logs: [...(prev.logs || []), { t: Date.now(), text: `[Upload] Failed: ${error.message || 'unknown error'}` }],
+      }));
       setStatus(AppStatus.ERROR);
       if (error instanceof DownloaderError) {
         setErrorMsg(error);
@@ -110,14 +158,23 @@ const App: React.FC = () => {
 
   const handleUrlSubmit = async (url: string) => {
     setErrorMsg(null);
-    setProgress({ stage: 'downloading', percentage: 0, message: 'Starting...', logs: [] });
+    setLastUrl(url);
+    const startedAt = Date.now();
+    setProgress({
+      stage: 'downloading',
+      percentage: 0,
+      message: 'Starting...',
+      startedAt,
+      logs: [{ t: startedAt, text: `[Client] Process requested for ${getPlatformName(url)} link → ${selectedLanguage}` }],
+    });
     setStatus(AppStatus.DOWNLOADING);
 
     try {
       // Direct Byte Transfer: No browser download needed!
       const data = await transcribeUrl(url, selectedLanguage, (progressVal, message, log) => {
         setProgress(prev => {
-          const newLogs = log ? [...(prev.logs || []), log] : prev.logs;
+          // Stamp each line on arrival so timestamps show when it happened.
+          const newLogs = log ? [...(prev.logs || []), { t: Date.now(), text: log }] : prev.logs;
           
           // If it's a log-only update (progressVal === -1)
           if (progressVal === -1) {
@@ -125,6 +182,7 @@ const App: React.FC = () => {
           }
 
           return {
+            ...prev,
             stage: progressVal === 100 ? 'processing' : 'downloading',
             percentage: progressVal,
             message: message || (progressVal === 100 ? 'Processing with Gemini...' : 'Downloading...'),
@@ -147,15 +205,20 @@ const App: React.FC = () => {
         translatedText: titlePrefix + data.translatedText + sourceFooter,
         videoUrl: url
       });
-      setProgress(prev => ({ 
-        ...prev, 
-        stage: 'complete', 
-        percentage: 100, 
-        message: 'Processing complete' 
+      setProgress(prev => ({
+        ...prev,
+        stage: 'complete',
+        percentage: 100,
+        message: 'Processing complete',
+        logs: [...(prev.logs || []), { t: Date.now(), text: '[Client] Done — result ready below.' }],
       }));
       setStatus(AppStatus.SUCCESS);
     } catch (error: any) {
       console.error(error);
+      setProgress(prev => ({
+        ...prev,
+        logs: [...(prev.logs || []), { t: Date.now(), text: `[Client] Failed: ${error.message || 'unknown error'} — your link is still in the box above.` }],
+      }));
       setStatus(AppStatus.ERROR);
       if (error instanceof DownloaderError) {
         setErrorMsg(error);
@@ -192,25 +255,45 @@ const App: React.FC = () => {
   }
 
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-slate-900 flex flex-col items-center py-12 px-4 sm:px-6 lg:px-8 transition-colors duration-300">
-      <div className="w-full max-w-4xl space-y-8">
+    <div className="min-h-screen bg-slate-50 dark:bg-slate-900 flex flex-col items-center py-4 px-4 sm:py-8 sm:px-6 lg:px-8 transition-colors duration-300">
+      <div className="w-full max-w-4xl space-y-4">
         <Header isDark={isDark} toggleTheme={toggleTheme} onOpenSettings={() => setIsSettingsOpen(true)} />
 
         <div className="bg-white dark:bg-slate-800 p-4 sm:p-6 rounded-2xl shadow-xl border border-slate-100 dark:border-slate-700 transition-colors duration-300">
           
           {/* Configuration Section (Only visible when IDLE or ERROR) */}
           {(status === AppStatus.IDLE || status === AppStatus.ERROR) && (
-            <div className="space-y-6">
-              <div className="flex flex-col sm:flex-row items-center justify-between gap-4">
-                <div className="w-full sm:w-auto">
-                  <label htmlFor="language" className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Target Language
-                  </label>
+            <div className="space-y-4">
+              {/* Tabs + language on one row */}
+              <div className="flex items-stretch gap-2">
+                <div className="flex min-w-0 flex-1 space-x-1 rounded-xl bg-slate-100 p-1 dark:bg-slate-700">
+                  {([
+                    ['url', 'Paste Link'],
+                    ['upload', 'Upload File'],
+                    ['history', 'History'],
+                  ] as const).map(([tab, label]) => (
+                    <button
+                      key={tab}
+                      onClick={() => setActiveTab(tab)}
+                      aria-pressed={activeTab === tab}
+                      className={`min-h-11 w-full min-w-0 whitespace-nowrap rounded-lg px-1 text-xs font-medium leading-5 focus:outline-none focus:ring-2 focus:ring-orange-500 sm:text-sm ${
+                        activeTab === tab
+                          ? 'bg-white text-orange-600 shadow dark:bg-slate-600 dark:text-orange-300'
+                          : 'text-slate-500 hover:text-orange-600 dark:text-slate-400 dark:hover:text-orange-400'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                <div className="shrink-0">
+                  <label htmlFor="language" className="sr-only">Target Language</label>
                   <select
                     id="language"
+                    title="Target Language"
                     value={selectedLanguage}
                     onChange={(e) => setSelectedLanguage(e.target.value)}
-                    className="block w-full pl-3 pr-10 py-2.5 text-base border-slate-300 dark:border-slate-600 focus:outline-none focus:ring-purple-500 focus:border-purple-500 sm:text-sm rounded-lg bg-slate-50 dark:bg-slate-700 dark:text-white border transition-shadow"
+                    className="h-full min-h-11 w-[7.5rem] rounded-xl border border-slate-300 bg-slate-50 py-2 pl-3 pr-8 text-sm text-slate-700 transition-shadow focus:border-orange-500 focus:outline-none focus:ring-orange-500 dark:border-slate-600 dark:bg-slate-700 dark:text-white sm:w-auto"
                   >
                     {SUPPORTED_LANGUAGES.map((lang) => (
                       <option key={lang.code} value={lang.name}>
@@ -221,42 +304,8 @@ const App: React.FC = () => {
                 </div>
               </div>
 
-              {/* Tabs */}
-              <div className="flex space-x-1 rounded-xl bg-slate-100 dark:bg-slate-700 p-1">
-                <button
-                  onClick={() => setActiveTab('url')}
-                  className={`w-full min-w-0 px-1 whitespace-nowrap rounded-lg py-2.5 text-xs sm:text-sm font-medium leading-5 ring-white ring-opacity-60 ring-offset-2 ring-offset-purple-400 focus:outline-none focus:ring-2 ${
-                    activeTab === 'url'
-                      ? 'bg-white dark:bg-slate-600 text-purple-700 dark:text-purple-300 shadow'
-                      : 'text-slate-500 dark:text-slate-400 hover:bg-white/[0.12] hover:text-purple-600'
-                  }`}
-                >
-                  Paste Link
-                </button>
-                <button
-                  onClick={() => setActiveTab('upload')}
-                  className={`w-full min-w-0 px-1 whitespace-nowrap rounded-lg py-2.5 text-xs sm:text-sm font-medium leading-5 ring-white ring-opacity-60 ring-offset-2 ring-offset-purple-400 focus:outline-none focus:ring-2 ${
-                    activeTab === 'upload'
-                      ? 'bg-white dark:bg-slate-600 text-purple-700 dark:text-purple-300 shadow'
-                      : 'text-slate-500 dark:text-slate-400 hover:bg-white/[0.12] hover:text-purple-600'
-                  }`}
-                >
-                  Upload File
-                </button>
-                <button
-                  onClick={() => setActiveTab('history')}
-                  className={`w-full min-w-0 px-1 whitespace-nowrap rounded-lg py-2.5 text-xs sm:text-sm font-medium leading-5 ring-white ring-opacity-60 ring-offset-2 ring-offset-purple-400 focus:outline-none focus:ring-2 ${
-                    activeTab === 'history'
-                      ? 'bg-white dark:bg-slate-600 text-purple-700 dark:text-purple-300 shadow'
-                      : 'text-slate-500 dark:text-slate-400 hover:bg-white/[0.12] hover:text-purple-600'
-                  }`}
-                >
-                  History
-                </button>
-              </div>
-
               {activeTab === 'url' ? (
-                <UrlInput onUrlSubmit={handleUrlSubmit} disabled={false} />
+                <UrlInput onUrlSubmit={handleUrlSubmit} disabled={false} initialUrl={lastUrl} onUrlChange={setLastUrl} />
               ) : activeTab === 'history' ? (
                 <HistoryPanel />
               ) : (
@@ -276,10 +325,23 @@ const App: React.FC = () => {
                 <div className="text-sm text-red-700 dark:text-red-300 w-full">
                   <p className="font-bold text-base mb-1">{displayErrorTitle}</p>
                   <p>{displayErrorText}</p>
+                  <p className="mt-2 text-xs text-red-500 dark:text-red-400">Your link is still in the box above — fix or retry without re-pasting. Full log below.</p>
+                </div>
+              </div>
+
+              {progress.logs && progress.logs.length > 0 && (
+                <LogConsole
+                  logs={progress.logs}
+                  title="yt-dlp Execution Log"
+                  defaultExpanded={true}
+                  startedAt={progress.startedAt}
+                />
+              )}
+
                   
-                  {/* Scenario 1: We have a URL, but proxies failed */}
-                  {manualDownloadUrl && (
-                    <div className="mt-3 p-4 bg-white dark:bg-slate-900 rounded-lg border border-slate-200 dark:border-slate-700 shadow-sm">
+              {/* Scenario 1: We have a URL, but proxies failed */}
+              {manualDownloadUrl && (
+                <div className="mt-3 p-4 bg-white dark:bg-slate-900 rounded-lg border border-slate-200 dark:border-slate-700 shadow-sm">
                       <p className="mb-3 text-slate-600 dark:text-slate-400 font-medium">
                         Solution: Download the audio manually
                       </p>
@@ -287,7 +349,7 @@ const App: React.FC = () => {
                         href={manualDownloadUrl} 
                         target="_blank" 
                         rel="noopener noreferrer"
-                        className="inline-flex items-center justify-center w-full sm:w-auto px-4 py-2 border border-transparent text-sm font-medium rounded-md shadow-sm text-white bg-purple-600 hover:bg-purple-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-purple-500 transition-colors"
+                        className="inline-flex min-h-11 items-center justify-center w-full sm:w-auto px-4 py-2 border border-transparent text-sm font-medium rounded-md shadow-sm text-white bg-orange-600 hover:bg-orange-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-orange-500 transition-colors"
                       >
                         <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4 mr-2" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                           <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
@@ -297,12 +359,12 @@ const App: React.FC = () => {
                       <p className="mt-3 text-xs text-slate-500 dark:text-slate-500">
                         Step 2: After downloading, switch to the <strong>"Upload File"</strong> tab above and select the file "extracted_audio.mp3".
                       </p>
-                    </div>
-                  )}
+                </div>
+              )}
 
-                  {/* Scenario 2: Resolver failed completely */}
-                  {isResolverError && (
-                    <div className="mt-3 p-4 bg-white dark:bg-slate-900 rounded-lg border border-slate-200 dark:border-slate-700 shadow-sm">
+              {/* Scenario 2: Resolver failed completely */}
+              {isResolverError && (
+                <div className="mt-3 p-4 bg-white dark:bg-slate-900 rounded-lg border border-slate-200 dark:border-slate-700 shadow-sm">
                       <p className="mb-2 text-slate-600 dark:text-slate-400 font-medium">
                         Solution: Use an external downloader
                       </p>
@@ -319,18 +381,9 @@ const App: React.FC = () => {
                           Details: {displayErrorDetails}
                         </p>
                       )}
-                    </div>
-                  )}
                 </div>
-              </div>
-
-              {progress.logs && progress.logs.length > 0 && (
-                <LogConsole 
-                  logs={progress.logs} 
-                  title="yt-dlp Execution Log" 
-                  defaultExpanded={true} 
-                />
               )}
+
             </div>
           )}
 
@@ -339,13 +392,14 @@ const App: React.FC = () => {
 
           {/* Result State */}
           {status === AppStatus.SUCCESS && result && (
-            <div className="space-y-6 animate-in fade-in slide-in-from-bottom-4 duration-700">
-              <LogConsole 
-                logs={progress.logs || []} 
-                title="Resolution History" 
-                defaultExpanded={true} 
-              />
+            <div className="space-y-4 animate-in fade-in slide-in-from-bottom-4 duration-700">
               <ResultCard result={result} onReset={handleReset} />
+              <LogConsole
+                logs={progress.logs || []}
+                title="Resolution History"
+                defaultExpanded={true}
+                startedAt={progress.startedAt}
+              />
             </div>
           )}
 

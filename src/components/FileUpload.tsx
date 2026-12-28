@@ -48,8 +48,8 @@ const FileUpload: React.FC<FileUploadProps> = ({ onFileSelect, disabled }) => {
       className={`
         relative border-2 border-dashed rounded-xl p-8 text-center transition-all duration-300 ease-in-out
         ${isDragging 
-          ? 'border-purple-500 bg-purple-50 dark:bg-slate-700 scale-[1.02]' 
-          : 'border-slate-300 dark:border-slate-600 hover:border-purple-400 dark:hover:border-purple-400 bg-white dark:bg-slate-800'
+          ? 'border-orange-500 bg-orange-50 dark:bg-slate-700 scale-[1.02]' 
+          : 'border-slate-300 dark:border-slate-600 hover:border-orange-400 dark:hover:border-orange-400 bg-white dark:bg-slate-800'
         }
         ${disabled ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'}
       `}
@@ -63,8 +63,8 @@ const FileUpload: React.FC<FileUploadProps> = ({ onFileSelect, disabled }) => {
       />
       
       <div className="flex flex-col items-center justify-center space-y-3">
-        <div className={`p-4 rounded-full ${isDragging ? 'bg-purple-100 dark:bg-slate-600' : 'bg-slate-100 dark:bg-slate-700'} transition-colors`}>
-          <svg xmlns="http://www.w3.org/2000/svg" className="h-8 w-8 text-purple-600 dark:text-purple-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+        <div className={`p-4 rounded-full ${isDragging ? 'bg-orange-100 dark:bg-slate-600' : 'bg-slate-100 dark:bg-slate-700'} transition-colors`}>
+          <svg xmlns="http://www.w3.org/2000/svg" className="h-8 w-8 text-orange-600 dark:text-orange-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
             <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12" />
           </svg>
         </div>
