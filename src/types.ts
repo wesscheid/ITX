@@ -1,3 +1,6 @@
+/** What the user wants from a link — the one mode choice on the main page. */
+export type Intent = 'transcribe' | 'caption' | 'download';
+
 export enum AppStatus {
   IDLE = 'IDLE',
   DOWNLOADING = 'DOWNLOADING',

@@ -7,7 +7,8 @@ import ResultCard from './components/ResultCard';
 import LogConsole from './components/LogConsole';
 import SettingsModal from './components/SettingsModal';
 import HistoryPanel from './components/HistoryPanel';
-import { SUPPORTED_LANGUAGES, AppStatus, ProcessingResult, ProcessingProgress } from './types';
+import LanguageRow from './components/LanguageRow';
+import { SUPPORTED_LANGUAGES, AppStatus, ProcessingResult, ProcessingProgress, Intent } from './types';
 import { validateFile, processFileInChunks, chunksToBlob } from './utils/fileHelpers';
 import { translateVideoStream, transcribeUrl } from './services/geminiService';
 import { fetchVideoFromUrl, DownloaderError } from './services/videoDownloaderService';
@@ -25,10 +26,19 @@ const App: React.FC = () => {
     const saved = stored('itx-language');
     return saved && SUPPORTED_LANGUAGES.some((lang) => lang.name === saved) ? saved : 'English';
   });
-  const [activeTab, setActiveTab] = useState<'upload' | 'url' | 'history'>(() => {
-    const saved = stored('itx-tab');
-    return saved === 'upload' || saved === 'history' ? saved : 'url';
+  // History is a library (header button), not an input mode.
+  const [showHistory, setShowHistory] = useState(false);
+  // Source: a link (default) or an uploaded file.
+  const [source, setSource] = useState<'link' | 'file'>(() => {
+    const saved = stored('itx-source') || stored('itx-tab');
+    return saved === 'file' || saved === 'upload' ? 'file' : 'link';
   });
+  // Intent: the one mode choice — what the user wants from the link.
+  const [intent, setIntent] = useState<Intent>(() => {
+    const saved = stored('itx-intent');
+    return saved === 'caption' || saved === 'download' ? saved : 'transcribe';
+  });
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
   // Kept in App so the pasted link survives UrlInput unmounting during
   // processing — an error must never wipe the user's URL.
   const [lastUrl, setLastUrl] = useState<string>('');
@@ -58,7 +68,8 @@ const App: React.FC = () => {
   }, [isDark]);
 
   useEffect(() => { store('itx-language', selectedLanguage); }, [selectedLanguage]);
-  useEffect(() => { store('itx-tab', activeTab); }, [activeTab]);
+  useEffect(() => { store('itx-source', source); }, [source]);
+  useEffect(() => { store('itx-intent', intent); }, [intent]);
 
   const toggleTheme = () => setIsDark(!isDark);
 
@@ -138,9 +149,16 @@ const App: React.FC = () => {
     }
   };
 
-  const handleFileSelect = async (file: File) => {
+  // Choosing a file doesn't start work — the one Transcribe button does.
+  const handleFileSelect = (file: File) => {
     setErrorMsg(null);
-    await processFile(file);
+    setSelectedFile(file);
+  };
+
+  const handleTranscribeFile = async () => {
+    if (!selectedFile) return;
+    setErrorMsg(null);
+    await processFile(selectedFile);
   };
 
   const getPlatformName = (url: string) => {
@@ -165,7 +183,7 @@ const App: React.FC = () => {
       percentage: 0,
       message: 'Starting...',
       startedAt,
-      logs: [{ t: startedAt, text: `[Client] Process requested for ${getPlatformName(url)} link → ${selectedLanguage}` }],
+      logs: [{ t: startedAt, text: `[Client] Transcribe requested for ${getPlatformName(url)} link → ${selectedLanguage}` }],
     });
     setStatus(AppStatus.DOWNLOADING);
 
@@ -230,6 +248,8 @@ const App: React.FC = () => {
 
   const handleReset = () => {
     setStatus(AppStatus.IDLE);
+    setSelectedFile(null);
+    setShowHistory(false);
     setResult(null);
     setErrorMsg(null);
     setProgress({ stage: 'downloading', percentage: 0, message: 'Preparing...' });
@@ -255,64 +275,79 @@ const App: React.FC = () => {
   }
 
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-slate-900 flex flex-col items-center py-4 px-4 sm:py-8 sm:px-6 lg:px-8 transition-colors duration-300">
-      <div className="w-full max-w-4xl space-y-4">
-        <Header isDark={isDark} toggleTheme={toggleTheme} onOpenSettings={() => setIsSettingsOpen(true)} />
+    <div className="min-h-screen bg-slate-50 dark:bg-slate-900 flex flex-col items-center py-4 px-4 sm:py-8 sm:px-6 lg:px-8">
+      <div className="w-full max-w-3xl space-y-4">
+        <Header isDark={isDark} toggleTheme={toggleTheme} onOpenSettings={() => setIsSettingsOpen(true)} historyActive={showHistory} onToggleHistory={() => { if (status === AppStatus.IDLE || status === AppStatus.ERROR) setShowHistory((v) => !v); }} />
 
-        <div className="bg-white dark:bg-slate-800 p-4 sm:p-6 rounded-2xl shadow-xl border border-slate-100 dark:border-slate-700 transition-colors duration-300">
+        <div className="bg-white dark:bg-slate-800 p-4 sm:p-6 rounded-2xl shadow-xl border border-slate-100 dark:border-slate-700">
           
-          {/* Configuration Section (Only visible when IDLE or ERROR) */}
+          {/* Main card: source first, then intent, then one button.
+              History swaps in from the header. */}
           {(status === AppStatus.IDLE || status === AppStatus.ERROR) && (
-            <div className="space-y-4">
-              {/* Tabs + language on one row */}
-              <div className="flex items-stretch gap-2">
-                <div className="flex min-w-0 flex-1 space-x-1 rounded-xl bg-slate-100 p-1 dark:bg-slate-700">
-                  {([
-                    ['url', 'Paste Link'],
-                    ['upload', 'Upload File'],
-                    ['history', 'History'],
-                  ] as const).map(([tab, label]) => (
-                    <button
-                      key={tab}
-                      onClick={() => setActiveTab(tab)}
-                      aria-pressed={activeTab === tab}
-                      className={`min-h-11 w-full min-w-0 whitespace-nowrap rounded-lg px-1 text-xs font-medium leading-5 focus:outline-none focus:ring-2 focus:ring-orange-500 sm:text-sm ${
-                        activeTab === tab
-                          ? 'bg-white text-orange-600 shadow dark:bg-slate-600 dark:text-orange-300'
-                          : 'text-slate-500 hover:text-orange-600 dark:text-slate-400 dark:hover:text-orange-400'
-                      }`}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-                <div className="shrink-0">
-                  <label htmlFor="language" className="sr-only">Target Language</label>
-                  <select
-                    id="language"
-                    title="Target Language"
-                    value={selectedLanguage}
-                    onChange={(e) => setSelectedLanguage(e.target.value)}
-                    className="h-full min-h-11 w-[7.5rem] rounded-xl border border-slate-300 bg-slate-50 py-2 pl-3 pr-8 text-sm text-slate-700 transition-shadow focus:border-orange-500 focus:outline-none focus:ring-orange-500 dark:border-slate-600 dark:bg-slate-700 dark:text-white sm:w-auto"
-                  >
-                    {SUPPORTED_LANGUAGES.map((lang) => (
-                      <option key={lang.code} value={lang.name}>
-                        {lang.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-
-              {activeTab === 'url' ? (
-                <UrlInput onUrlSubmit={handleUrlSubmit} disabled={false} initialUrl={lastUrl} onUrlChange={setLastUrl} />
-              ) : activeTab === 'history' ? (
+            showHistory ? (
+              <div className="space-y-3">
+                <button
+                  type="button"
+                  onClick={() => setShowHistory(false)}
+                  className="flex min-h-11 items-center gap-1 text-[15px] font-semibold text-orange-600 transition-colors hover:text-orange-500 dark:text-orange-400"
+                >
+                  <svg xmlns="http://www.w3.org/2000/svg" className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 19l-7-7 7-7" />
+                  </svg>
+                  New
+                </button>
                 <HistoryPanel />
-              ) : (
-                 <FileUpload onFileSelect={handleFileSelect} disabled={false} />
-              )}
-             
-            </div>
+              </div>
+            ) : source === 'link' ? (
+              <UrlInput
+                onUrlSubmit={handleUrlSubmit}
+                disabled={false}
+                initialUrl={lastUrl}
+                onUrlChange={setLastUrl}
+                intent={intent}
+                onIntentChange={setIntent}
+                selectedLanguage={selectedLanguage}
+                onLanguageChange={setSelectedLanguage}
+                onSwitchToUpload={() => setSource('file')}
+              />
+            ) : (
+              <div className="flex flex-col gap-4">
+                <FileUpload
+                  onFileSelect={handleFileSelect}
+                  file={selectedFile}
+                  onClear={() => setSelectedFile(null)}
+                  disabled={false}
+                />
+                <p className="-mt-2 text-center text-sm text-slate-500 dark:text-slate-400">
+                  or{' '}
+                  <button
+                    type="button"
+                    onClick={() => setSource('link')}
+                    className="min-h-11 font-medium text-orange-600 underline decoration-orange-300 underline-offset-2 transition-colors hover:text-orange-500 dark:text-orange-400"
+                  >
+                    use a link instead
+                  </button>
+                </p>
+                {/* Files only transcribe — no intent picker here, on purpose. */}
+                <div className="flex min-h-11 flex-col justify-center">
+                  <LanguageRow value={selectedLanguage} onChange={setSelectedLanguage} />
+                  <p className="text-center text-[13px] text-slate-500 dark:text-slate-400">
+                    Transcript of your file, saved to History.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleTranscribeFile}
+                  disabled={!selectedFile}
+                  className="flex min-h-11 w-full items-center justify-center gap-2 rounded-2xl bg-orange-600 px-4 py-4 text-[17px] font-extrabold text-white shadow-lg shadow-orange-900/20 transition-all hover:bg-orange-500 active:scale-[0.99] disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-500 disabled:shadow-none dark:disabled:bg-slate-700 dark:disabled:text-slate-400"
+                >
+                  <span>Transcribe</span>
+                  <svg xmlns="http://www.w3.org/2000/svg" className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M14 5l7 7m0 0l-7 7m7-7H3" />
+                  </svg>
+                </button>
+              </div>
+            )
           )}
 
           {/* Error Message Area */}
@@ -357,7 +392,7 @@ const App: React.FC = () => {
                         Click to Download Audio
                       </a>
                       <p className="mt-3 text-xs text-slate-500 dark:text-slate-500">
-                        Step 2: After downloading, switch to the <strong>"Upload File"</strong> tab above and select the file "extracted_audio.mp3".
+                        Step 2: After downloading, tap "upload a file instead" above and select the file "extracted_audio.mp3".
                       </p>
                 </div>
               )}
@@ -374,7 +409,7 @@ const App: React.FC = () => {
                       <ol className="list-decimal list-inside text-xs text-slate-600 dark:text-slate-400 space-y-1 mb-3">
                         <li>Go to a site like <strong>SnapInsta</strong> or <strong>SaveIG</strong>.</li>
                         <li>Paste your Instagram link there and download the video/audio.</li>
-                        <li>Come back here and use the <strong>"Upload File"</strong> tab.</li>
+                        <li>Come back here and tap "upload a file instead".</li>
                       </ol>
                       {displayErrorDetails && (
                         <p className="mt-3 text-xs text-red-400 dark:text-red-500 font-mono bg-red-900/10 p-2 rounded-md overflow-x-auto">

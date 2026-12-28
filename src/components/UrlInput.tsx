@@ -1,20 +1,37 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { isValidVideoUrl } from '../services/videoDownloaderService';
 import PostCaptionCard from './PostCaptionCard';
+import LanguageRow from './LanguageRow';
 import { formatElapsed } from './LogConsole';
+import type { Intent } from '../types';
 
 interface UrlInputProps {
   onUrlSubmit: (url: string) => void;
   disabled: boolean;
-  /** URL preserved by App across unmounts (e.g. after a Process error). */
+  /** URL preserved by App across unmounts (e.g. after a Transcribe error). */
   initialUrl?: string;
   onUrlChange?: (url: string) => void;
+  /** The one mode choice: what the user wants from this link. */
+  intent: Intent;
+  onIntentChange: (intent: Intent) => void;
+  selectedLanguage: string;
+  onLanguageChange: (language: string) => void;
+  onSwitchToUpload: () => void;
 }
 
-const secondaryButtonClass =
-  'flex min-h-11 w-full min-w-0 items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-2 py-2.5 text-[13px] font-semibold leading-tight text-slate-700 transition-all hover:border-orange-400 hover:text-orange-600 active:scale-95 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-200 dark:hover:border-orange-500 dark:hover:text-orange-400 sm:text-sm';
+const INTENTS: { value: Intent; label: string }[] = [
+  { value: 'transcribe', label: 'Transcribe' },
+  { value: 'caption', label: 'Caption' },
+  { value: 'download', label: 'Download' },
+];
 
-const UrlInput: React.FC<UrlInputProps> = ({ onUrlSubmit, disabled, initialUrl = '', onUrlChange }) => {
+const OUTCOME: Record<Intent, string> = {
+  transcribe: 'Transcript + post caption, saved to History.',
+  caption: 'Caption only — no transcription. Image-only posts too. Saved to History.',
+  download: 'Video file only, MP4 up to 720p (~60s server limit).',
+};
+
+const UrlInput: React.FC<UrlInputProps> = ({ onUrlSubmit, disabled, initialUrl = '', onUrlChange, intent, onIntentChange, selectedLanguage, onLanguageChange, onSwitchToUpload }) => {
   const [url, setUrlState] = useState(initialUrl);
   const [downloadState, setDownloadState] = useState<'idle' | 'preparing' | 'done' | 'error'>('idle');
   const [downloadError, setDownloadError] = useState('');
@@ -70,12 +87,13 @@ const UrlInput: React.FC<UrlInputProps> = ({ onUrlSubmit, disabled, initialUrl =
     return () => window.removeEventListener('focus', handleFocus);
   }, [checkClipboard, url]);
 
+  // Enter (or the one big button) runs whichever intent is selected.
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (busy) return;
-    if (url.trim()) {
-      onUrlSubmit(url.trim());
-    }
+    if (busy || !url.trim()) return;
+    if (intent === 'caption') void handleGetCaption();
+    else if (intent === 'download') void handleDownloadVideo();
+    else onUrlSubmit(url.trim());
   };
 
   // Download the video only, without transcribing. Reuses the same
@@ -189,95 +207,122 @@ const UrlInput: React.FC<UrlInputProps> = ({ onUrlSubmit, disabled, initialUrl =
     inputRef.current?.focus();
   };
 
+  const primaryLabel =
+    captionState === 'loading'
+      ? `Getting caption…${busyElapsed ? ` ${busyElapsed}` : ''}`
+      : downloadState === 'preparing'
+        ? `Preparing download…${busyElapsed ? ` ${busyElapsed}` : ''}`
+        : intent === 'caption'
+          ? 'Get Caption'
+          : intent === 'download'
+            ? 'Download Video'
+            : 'Transcribe';
+
   return (
     <div className="w-full min-w-0">
-      <form onSubmit={handleSubmit} className="flex flex-col gap-3">
-        <div className="relative min-w-0 rounded-2xl border border-slate-700 bg-slate-800 shadow-2xl dark:bg-slate-900">
-          <input
-            ref={inputRef}
-            type="url"
-            id="video-url"
-            required
-            inputMode="url"
-            autoComplete="off"
-            autoCapitalize="off"
-            autoCorrect="off"
-            spellCheck={false}
-            placeholder="Insert video link here..."
-            value={url}
-            onChange={(e) => { setUrl(e.target.value); setDownloadState('idle'); setDownloadError(''); setCaptionState('idle'); setCaptionError(''); setCaptionResult(null); }}
-            disabled={disabled || busy}
-            className="w-full min-w-0 bg-transparent py-4 pl-4 pr-12 text-base text-white placeholder-slate-500 focus:outline-none sm:text-lg"
-          />
-          {url && (
+      <form onSubmit={handleSubmit} className="flex flex-col gap-4">
+        {/* 1 · Source: one link field, Paste lives inside it */}
+        <div>
+          <div className="relative min-w-0 rounded-2xl border border-slate-700 bg-slate-800 shadow-2xl dark:bg-slate-900">
+            <input
+              ref={inputRef}
+              type="url"
+              id="video-url"
+              inputMode="url"
+              autoComplete="off"
+              autoCapitalize="off"
+              autoCorrect="off"
+              spellCheck={false}
+              placeholder="Paste a video or post link…"
+              aria-label="Video or post link"
+              value={url}
+              onChange={(e) => { setUrl(e.target.value); setDownloadState('idle'); setDownloadError(''); setCaptionState('idle'); setCaptionError(''); setCaptionResult(null); }}
+              disabled={disabled || busy}
+              className={`w-full min-w-0 bg-transparent py-4 pl-4 text-base text-white placeholder-slate-500 focus:outline-none sm:text-lg ${url ? 'pr-12' : 'pr-24'}`}
+            />
+            {!url ? (
+              <button
+                type="button"
+                onClick={handlePaste}
+                disabled={disabled || busy}
+                className="absolute right-1.5 top-1/2 flex min-h-11 -translate-y-1/2 items-center rounded-xl bg-orange-600 px-4 text-sm font-bold text-white transition-all hover:bg-orange-500 active:scale-95 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                Paste
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={handleClear}
+                disabled={disabled || busy}
+                className="absolute right-1 top-1/2 flex h-11 w-11 -translate-y-1/2 items-center justify-center text-slate-500 transition-colors hover:text-slate-300 disabled:opacity-50"
+                title="Clear input"
+                aria-label="Clear input"
+              >
+                <svg xmlns="http://www.w3.org/2000/svg" className="h-5 w-5" viewBox="0 0 20 20" fill="currentColor">
+                  <path fillRule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zM8.707 7.293a1 1 0 00-1.414 1.414L8.586 10l-1.293 1.293a1 1 0 101.414 1.414L10 11.414l1.293 1.293a1 1 0 001.414-1.414L11.414 10l1.293-1.293a1 1 0 00-1.414-1.414L10 8.586 8.707 7.293z" clipRule="evenodd" />
+                </svg>
+              </button>
+            )}
+          </div>
+          <p className="mt-2 text-center text-sm text-slate-500 dark:text-slate-400">
+            or{' '}
             <button
               type="button"
-              onClick={handleClear}
+              onClick={onSwitchToUpload}
               disabled={disabled || busy}
-              className="absolute right-1 top-1/2 flex h-11 w-11 -translate-y-1/2 items-center justify-center text-slate-500 transition-colors hover:text-slate-300 disabled:opacity-50"
-              title="Clear input"
-              aria-label="Clear input"
+              className="min-h-11 font-medium text-orange-600 underline decoration-orange-300 underline-offset-2 transition-colors hover:text-orange-500 disabled:cursor-not-allowed disabled:opacity-50 dark:text-orange-400"
             >
-              <svg xmlns="http://www.w3.org/2000/svg" className="h-5 w-5" viewBox="0 0 20 20" fill="currentColor">
-                <path fillRule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zM8.707 7.293a1 1 0 00-1.414 1.414L8.586 10l-1.293 1.293a1 1 0 101.414 1.414L10 11.414l1.293 1.293a1 1 0 001.414-1.414L11.414 10l1.293-1.293a1 1 0 00-1.414-1.414L10 8.586 8.707 7.293z" clipRule="evenodd" />
-              </svg>
+              upload a file instead
             </button>
-          )}
+          </p>
         </div>
 
-        {/* THE primary action */}
+        {/* 2 · Intent: the only mode choice on the page */}
+        <div
+          role="radiogroup"
+          aria-label="What do you want from this link?"
+          className="flex rounded-2xl bg-slate-100 p-1 dark:bg-slate-700"
+        >
+          {INTENTS.map(({ value, label }) => (
+            <button
+              key={value}
+              type="button"
+              role="radio"
+              aria-checked={intent === value}
+              disabled={disabled || busy}
+              onClick={() => onIntentChange(value)}
+              className={`min-h-11 w-full min-w-0 whitespace-nowrap rounded-xl px-1 text-sm font-semibold leading-5 transition-all focus:outline-none focus:ring-2 focus:ring-orange-500 disabled:cursor-not-allowed ${
+                intent === value
+                  ? 'bg-orange-600 text-white shadow'
+                  : 'text-slate-500 hover:text-orange-600 dark:text-slate-300 dark:hover:text-orange-300'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
+        {/* 3 · Context: only the controls this intent needs */}
+        <div className="flex min-h-11 flex-col justify-center">
+          {intent === 'transcribe' && (
+            <LanguageRow value={selectedLanguage} onChange={onLanguageChange} disabled={disabled || busy} />
+          )}
+          <p className="text-center text-[13px] text-slate-500 dark:text-slate-400">{OUTCOME[intent]}</p>
+        </div>
+
+        {/* 4 · One button, label follows intent */}
         <button
           type="submit"
           disabled={disabled || busy || !url.trim()}
-          className="flex min-h-11 w-full items-center justify-center gap-2 rounded-xl bg-orange-600 px-4 py-3.5 text-base font-black text-white shadow-lg shadow-orange-900/20 transition-all hover:bg-orange-500 active:scale-[0.99] disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-500 disabled:shadow-none dark:disabled:bg-slate-700"
+          className="flex min-h-11 w-full items-center justify-center gap-2 rounded-2xl bg-orange-600 px-4 py-4 text-[17px] font-extrabold text-white shadow-lg shadow-orange-900/20 transition-all hover:bg-orange-500 active:scale-[0.99] disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-500 disabled:shadow-none dark:disabled:bg-slate-700 dark:disabled:text-slate-400"
         >
-          <span>Process</span>
-          <svg xmlns="http://www.w3.org/2000/svg" className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M14 5l7 7m0 0l-7 7m7-7H3" />
-          </svg>
+          <span>{primaryLabel}</span>
+          {!busy && (
+            <svg xmlns="http://www.w3.org/2000/svg" className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M14 5l7 7m0 0l-7 7m7-7H3" />
+            </svg>
+          )}
         </button>
-
-        {/* Quiet secondaries, one row */}
-        <div className="grid grid-cols-3 gap-2">
-          <button
-            type="button"
-            onClick={handlePaste}
-            disabled={disabled || busy}
-            className={secondaryButtonClass}
-          >
-            <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2" />
-            </svg>
-            <span>Paste</span>
-          </button>
-          <button
-            type="button"
-            onClick={handleGetCaption}
-            disabled={disabled || busy || !url.trim()}
-            title="Grab just the post caption — no transcription. Works for image-only posts."
-            className={secondaryButtonClass}
-          >
-            <svg xmlns="http://www.w3.org/2000/svg" className="hidden h-4 w-4 shrink-0 sm:block" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M7 8h10M7 12h6m-6 4h4M5 3h14a2 2 0 012 2v14a2 2 0 01-2 2H5a2 2 0 01-2-2V5a2 2 0 012-2z" />
-            </svg>
-            <span>{captionState === 'loading' ? 'Getting…' : 'Get Caption'}</span>
-          </button>
-          <button
-            type="button"
-            onClick={handleDownloadVideo}
-            disabled={disabled || busy || !url.trim()}
-            title="Download the video only, without transcribing"
-            className={secondaryButtonClass}
-          >
-            <svg xmlns="http://www.w3.org/2000/svg" className="hidden h-4 w-4 shrink-0 sm:block" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
-            </svg>
-            <span>{downloadState === 'preparing' ? 'Preparing…' : 'Download Video'}</span>
-          </button>
-        </div>
-        <p className="text-center text-xs text-slate-500 dark:text-slate-400">
-          Get Caption = caption only, no transcription (image-only posts too) · Download Video = file only
-        </p>
 
         {downloadState === 'preparing' && (
           <p className="text-center text-sm text-orange-500" role="status">
